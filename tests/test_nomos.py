@@ -548,3 +548,12 @@ def test_cell_activity_aligns_genes_by_name():
 
     with pytest.raises(KeyError):
         model.cell_activity(df[genes[:-1]])
+
+
+def test_duplicate_tf_names_are_deduplicated():
+    """Duplicate TF names or equivalent integer indices must not duplicate predictor columns."""
+    Y, genes, tfs, _ = _make_synthetic_counts(seed=7)
+    r1 = nomos.Nomos(device="cpu", seed=1).fit(Y, gene_names=genes, tf_names=tfs, compute_fdr=False)
+    r2 = nomos.Nomos(device="cpu", seed=1).fit(Y, gene_names=genes, tf_names=tfs + [tfs[0], 0], compute_fdr=False)
+    assert list(r2.tf_names) == list(r1.tf_names)
+    np.testing.assert_allclose(r2.weights, r1.weights)

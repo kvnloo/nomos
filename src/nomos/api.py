@@ -139,15 +139,20 @@ class Nomos:
             t_names = list(gnames)
         else:
             tf_idx_list, t_names = [], []
+            seen_tf: set[int] = set()
             for t in tf_names:
                 if isinstance(t, (int, np.integer)):
                     ti = int(t)
-                    if 0 <= ti < G:
+                    if 0 <= ti < G and ti not in seen_tf:
+                        seen_tf.add(ti)
                         tf_idx_list.append(ti)
                         t_names.append(gnames[ti])
                 elif t in gene_to_idx:
-                    tf_idx_list.append(gene_to_idx[t])
-                    t_names.append(str(t))
+                    ti = gene_to_idx[t]
+                    if ti not in seen_tf:
+                        seen_tf.add(ti)
+                        tf_idx_list.append(ti)
+                        t_names.append(str(t))
             if not tf_idx_list:
                 raise ValueError("None of the supplied tf_names matched the expression matrix genes.")
             tf_idx = np.asarray(tf_idx_list, dtype=int)
