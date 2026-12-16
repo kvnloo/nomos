@@ -503,3 +503,48 @@ def test_copula_row_independence_t1_ipr_and_tiny_positive_scale():
     r_s1 = nomos.Nomos(device="cpu", seed=42).fit(X_sgn, tf_names=list(range(5)), compute_fdr=False)
     r_s2 = nomos.Nomos(device="cpu", seed=42).fit(X_sgn * 1e-13, tf_names=list(range(5)), compute_fdr=False)
     assert np.allclose(r_s1.weights, r_s2.weights, atol=1e-5)
+
+
+def test_cell_activity_aligns_genes_by_name():
+    """cell_activity() aligns AnnData and DataFrame columns by gene name rather than position."""
+    import anndata as ad
+    import pandas as pd
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(0)
+    N, G, T = 240, 24, 4
+    tf = rng.normal(0.0, 1.0, size=(N, T))
+    W = np.zeros((T, G), dtype=np.float64)
+    W[np.arange(T), np.arange(T)] = 1.0
+    for g in range(T, G):
+        W[rng.integers(T), g] = rng.choice([-1.0, 1.0]) * 0.8
+    genes = [f"g{i}" for i in range(G)]
+    counts = rng.poisson(np.exp(1.0 + 0.6 * (tf @ W) + rng.normal(0.0, 0.2, size=(N, G)))).astype(np.float32)
+    df = pd.DataFrame(counts, columns=genes)
+
+    model = nomos.Nomos(device="cpu", seed=0)
+    model.fit(df, tf_names=genes[:T], compute_fdr=False)
+    act_ref = model.cell_activity(df)
+
+    perm = list(rng.permutation(genes))
+    act_df_perm = model.cell_activity(df[perm])
+    assert np.allclose(act_df_perm.to_numpy(), act_ref.to_numpy(), atol=1e-6)
+
+    adata = ad.AnnData(X=sp.csr_matrix(counts), var=pd.DataFrame(index=genes))
+    act_ad_perm = model.cell_activity(adata[:, perm].copy())
+    assert np.allclose(act_ad_perm.to_numpy(), act_ref.to_numpy(), atol=1e-6)
+
+    df_extra = df[perm].copy()
+    df_extra["extra_gene"] = 1.0
+    act_df_extra = model.cell_activity(df_extra)
+    assert np.allclose(act_df_extra.to_numpy(), act_ref.to_numpy(), atol=1e-6)
+
+    adata_extra = ad.AnnData(
+        X=df_extra.to_numpy(dtype=np.float32),
+        var=pd.DataFrame(index=list(df_extra.columns)),
+    )
+    act_ad_extra = model.cell_activity(adata_extra)
+    assert np.allclose(act_ad_extra.to_numpy(), act_ref.to_numpy(), atol=1e-6)
+
+    with pytest.raises(KeyError):
+        model.cell_activity(df[genes[:-1]])

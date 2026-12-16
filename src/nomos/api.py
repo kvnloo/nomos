@@ -320,7 +320,24 @@ class Nomos:
         """Compute per-cell TF regulatory activity scores (cells x TFs) from inferred regulons."""
         if self._internal_ is None:
             raise RuntimeError("Call fit() before cell_activity().")
-        X, _ = _extract_matrix_and_names(data, gene_names=self.result_.gene_names, layer=layer)
+        ref = list(self.result_.gene_names)
+        if hasattr(data, "X") and hasattr(data, "var_names"):
+            names = list(data.var_names)
+            if names != ref:
+                idx_map = {g: i for i, g in enumerate(names)}
+                missing = [g for g in ref if g not in idx_map]
+                if missing:
+                    raise KeyError(f"{len(missing)} fitted genes absent from data, e.g. {missing[:5]}")
+                data = data[:, [idx_map[g] for g in ref]]
+        elif isinstance(data, pd.DataFrame):
+            names = list(data.columns)
+            if names != ref:
+                idx_map = {g: i for i, g in enumerate(names)}
+                missing = [g for g in ref if g not in idx_map]
+                if missing:
+                    raise KeyError(f"{len(missing)} fitted genes absent from data, e.g. {missing[:5]}")
+                data = data.iloc[:, [idx_map[g] for g in ref]]
+        X, _ = _extract_matrix_and_names(data, gene_names=ref, layer=layer)
         transform = self._internal_["transform"]
         W = self.result_.weights
         W_norm = W / np.maximum(np.linalg.norm(W, axis=1, keepdims=True), 1e-8)
