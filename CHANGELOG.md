@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.1.1 (2026-12-17)
+
+- Fixed `batch_key`/`donor_key` consistency in exposure shrinkage, Pass-3 cyclic flow, epistasis cloud, and single-batch Mirror e-BH (#3, @birnayt).
+- Applied `prior_mask` inside `groupby` and manifold `state_weights` regressions (#4, @Ruheng-W).
+
 ## v2.1.0
 
 All v2.1.0 numbers come from one frozen-code run of `nomos` v2.1.0 with no tuning changes across all 30 datasets (code fingerprint b882c6cef49bffa1, the first 16 hex characters of SHA-256 over the sorted `src/nomos/*.py` files).

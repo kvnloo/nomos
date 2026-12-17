@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nomos-grn"
-version = "2.1.0"
+version = "2.1.1"
 description = "Causal gene regulatory network inference, context-aware regulons, and nonlinear in-silico perturbation at million-cell scale."
 readme = "README.md"
 license = "MIT"
