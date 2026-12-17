@@ -1016,3 +1016,132 @@ def test_map_mutilated_sem_unperturbed_tf_matches_bruteforce_schur():
         expected = W_obs[keep, g] + np.linalg.solve(Xk.T @ Xk + np.eye(T - 1), Xk.T @ rk)
         np.testing.assert_allclose(W_out[keep, g], expected, atol=1e-12)
         assert W_out[g, g] == 0.0
+
+
+def test_batch_key_within_batch_exposure_prevents_depth_collider():
+    """Regression: batch_key must estimate exposure shrinkage within-batch to prevent between-batch depth colliders."""
+    from nomos._canonical import StreamingCanonicalTransform
+
+    rng = np.random.default_rng(10)
+    N, G, T, D = 2400, 180, 14, 12
+    batches = np.repeat(np.arange(D), N // D)
+    base_mu = np.exp(rng.normal(-1.0, 1.1, size=(1, G)))
+    b_depth = np.exp(rng.normal(0.0, 0.8, size=D))
+    lib_within = np.exp(rng.normal(0.0, 0.5, size=(N, 1)))
+    # Non-TF genes scale with total depth; TFs share between-batch depth shifts only (null within each batch)
+    lam_tf = b_depth[batches, None] * base_mu[:, :T]
+    lam_ntf = b_depth[batches, None] * lib_within * base_mu[:, T:]
+    Y = np.hstack([
+        rng.negative_binomial(2.0, 2.0 / (2.0 + lam_tf)),
+        rng.negative_binomial(2.0, 2.0 / (2.0 + lam_ntf)),
+    ]).astype(np.float32)
+
+    # Brute-force per-batch demeaned OLS reference check for exact within-batch js_b
+    tr_cpu = StreamingCanonicalTransform(seed=42).fit(Y, tf_indices=np.arange(T), device=torch.device("cpu"), batch_ids=batches, n_batches=D)
+    Y64 = Y.astype(np.float64)
+    lp = np.maximum(Y64[:, tr_cpu.pool_mask].sum(axis=1, keepdims=True), 1.0)
+    lgo = np.maximum(lp - Y64 * tr_cpu.pool_mask[None, :], 1.0)
+    ell_g = np.exp(tr_cpu.rho_lib * (np.log(lgo) - tr_cpu.med_log_lgo[None, :]))
+    Y_dm = Y64.copy()
+    E_dm = ell_g.copy()
+    for b in range(D):
+        mb = batches == b
+        Y_dm[mb] -= Y_dm[mb].mean(axis=0, keepdims=True)
+        E_dm[mb] -= E_dm[mb].mean(axis=0, keepdims=True)
+    ev = (E_dm ** 2).sum(axis=0)
+    cv = (Y_dm * E_dm).sum(axis=0)
+    yv = (Y_dm ** 2).sum(axis=0)
+    b_ref = np.where(ev > 1e-8, np.maximum(cv / np.maximum(ev, 1e-8), 0.0), 0.0)
+    rss_ref = np.maximum(yv - 2.0 * b_ref * cv + (b_ref ** 2) * ev, 1e-12)
+    se_ref = np.sqrt((rss_ref / float(N - D - 1)) / np.maximum(ev, 1e-8))
+    t_ref = np.where((ev > 1e-8) & (se_ref > 1e-12), b_ref / np.maximum(se_ref, 1e-12), 0.0)
+    js_ref = np.clip(1.0 - 9.0 / np.maximum(t_ref ** 2, 1e-12), 0.0, 1.0)
+    np.testing.assert_allclose(tr_cpu.js_b, js_ref, atol=1e-10)
+    if torch.cuda.is_available():
+        tr_gpu = StreamingCanonicalTransform(seed=42).fit(Y, tf_indices=np.arange(T), device=torch.device("cuda"), batch_ids=batches, n_batches=D)
+        np.testing.assert_allclose(tr_gpu.js_b, tr_cpu.js_b, atol=1e-5)
+
+    m = nomos.Nomos(device="cpu", seed=42)
+    r = m.fit(Y, tf_names=list(range(T)), batch_key=batches.reshape(-1, 1), compute_fdr=True, fdr_alpha=0.05)
+    tf_js_med = float(np.median(m._internal_["transform"].js_b[:T]))
+    ntf_js_med = float(np.median(m._internal_["transform"].js_b[T:]))
+    assert tf_js_med < 0.1, f"Between-batch depth leaked into TF exposure shrinkage: median js_b={tf_js_med:.3f}"
+    assert ntf_js_med > 0.7, f"Within-batch non-TF exposure shrinkage lost: median js_b={ntf_js_med:.3f}"
+    assert int(r.selected.sum()) == 0, f"Exposure collider called {int(r.selected.sum())} false null edges"
+    assert r.diagnostics["R_epi"] == 0
+    assert float(np.max(np.abs(r.weights[:, :T]))) < 0.05
+
+
+def test_batch_key_centers_cyclic_flow_on_donor_shifts():
+    """Regression: Pass 3 cyclic non-Gaussian flow must remove per-batch means when donor_key/batch_key is passed."""
+    rng = np.random.default_rng(42)
+    N, G, T, D = 2400, 100, 12, 6
+    donors = np.repeat(np.arange(D), N // D)
+    B = np.zeros((G, G))
+    for u, v in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (6, 7), (7, 8), (8, 9), (1, 0)]:
+        B[v, u] = 0.55 if (u, v) != (1, 0) else -0.55
+    for t in range(T):
+        tgts = rng.choice(np.arange(T, G), size=6, replace=False)
+        B[tgts, t] = rng.choice([-1.0, 1.0], size=6) * 0.65
+    eps = (rng.gamma(1.3, 1.0, size=(N, G)) - 1.3) / np.sqrt(1.3)
+    X_clean = (eps @ np.linalg.inv(np.eye(G) - B).T).astype(np.float32)
+    d_shift = (np.exp(rng.normal(0.0, 1.1, size=(D, 2))) @ rng.normal(0.0, 2.5, size=(G, 2)).T).astype(np.float32)
+    X_donor = (X_clean + d_shift[donors]).astype(np.float32)
+
+    r_donor = nomos.Nomos(device="cpu", seed=42).fit(X_donor, tf_names=list(range(T)), donor_key=donors, compute_fdr=False)
+    true_dir = [(1, 2), (2, 3), (3, 4), (4, 5), (6, 7), (7, 8), (8, 9)]
+    dir_acc = float(np.mean([1.0 if abs(r_donor.weights[u, v]) > abs(r_donor.weights[v, u]) else 0.0 for u, v in true_dir]))
+    assert dir_acc >= 0.85, f"Donor shifts degraded cyclic TF->TF dir_acc to {dir_acc:.3f}"
+    assert r_donor.weights[0, 1] > 0.05 and r_donor.weights[1, 0] < -0.05
+
+
+def test_batch_key_centers_epistasis_rollout_cloud():
+    """Regression: Z_log_cloud must be batch-centered to match _fit_cv_epistasis_chunked during simulate_perturbation()."""
+    rng = np.random.default_rng(7)
+    N, G, T, D = 2000, 80, 10, 4
+    donors = np.repeat(np.arange(D), N // D)
+    genes = [f"G{i}" for i in range(G)]
+    Z0 = rng.normal(size=(N, G))
+    Z0[:, 10:25] += (2.5 * np.tanh(Z0[:, 0]) * np.tanh(Z0[:, 1]))[:, None]
+    X_clean = Z0.astype(np.float32)
+    d_eff = np.zeros((D, G), dtype=np.float32)
+    d_eff[0, :T] = 5.0; d_eff[1, :T] = -5.0; d_eff[2, :T] = 3.0; d_eff[3, :T] = -3.0
+    X_shift = X_clean + d_eff[donors]
+
+    m_c = nomos.Nomos(device="cpu", seed=42)
+    m_c.fit(X_clean, gene_names=genes, tf_names=genes[:T], donor_key=donors, compute_fdr=False)
+    s_c = m_c.simulate_perturbation({"G0": 1.5, "G1": 1.5}, as_series=False)
+
+    m_s = nomos.Nomos(device="cpu", seed=42)
+    m_s.fit(X_shift, gene_names=genes, tf_names=genes[:T], donor_key=donors, compute_fdr=False)
+    s_s = m_s.simulate_perturbation({"G0": 1.5, "G1": 1.5}, as_series=False)
+
+    assert float(np.mean(s_s[10:25])) > 0.30, (
+        f"Un-centered Z_log_cloud collapsed epistasis shift: {np.mean(s_s[10:25]):.4f} vs {np.mean(s_c[10:25]):.4f}"
+    )
+    assert float(np.corrcoef(s_c, s_s)[0, 1]) > 0.80, (
+        f"Epistasis rollout correlation degraded under donor shifts: {float(np.corrcoef(s_c, s_s)[0, 1]):.4f}"
+    )
+
+    # Exact batch-centering identity on raw integer counts (kappa == 1.0)
+    Y_cnt = rng.poisson(np.exp(np.clip(0.5 * Z0[:400] + 1.0 * (donors[:400, None] == 0), -3, 3))).astype(np.float32)
+    m_cnt = nomos.Nomos(device="cpu", seed=42)
+    m_cnt.fit(Y_cnt, gene_names=genes, tf_names=genes[:T], donor_key=donors[:400], compute_fdr=False)
+    # Since N=400 <= 512, Z_log_cloud holds all 400 cells and each donor's column mean is identically 0
+    for d in range(D):
+        md = donors[:400] == d
+        if np.any(md):
+            assert float(np.max(np.abs(m_cnt._internal_["Z_log_cloud"][md].mean(axis=0)))) < 1e-5
+
+
+def test_single_batch_key_preserves_mirror_ebh():
+    """Regression: a 1-batch batch_key falls back to cell split-half Mirror e-BH instead of returning qvalues=None."""
+    rng = np.random.default_rng(19)
+    X = rng.normal(size=(400, 40)).astype(np.float32)
+    r_b1 = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(6)), batch_key=np.zeros(400, dtype=int), compute_fdr=True)
+    assert r_b1.qvalues is not None and r_b1.selected is not None
+    assert int(r_b1.selected.sum()) == 0
+    # Explicit 1-group split_key still warns and returns qvalues=None
+    with pytest.warns(UserWarning, match="Split-half Mirror e-BH"):
+        r_s1 = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(6)), split_key=np.zeros(400, dtype=int), compute_fdr=True)
+    assert r_s1.qvalues is None and r_s1.selected is None

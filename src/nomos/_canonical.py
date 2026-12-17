@@ -339,7 +339,14 @@ class StreamingCanonicalTransform:
         ell_g = np.exp(self.rho_lib * (np.log(lgo) - self.med_log_lgo[None, :]))
         return 1.0 + self.js_b[None, :] * (ell_g - 1.0)
 
-    def fit(self, X, tf_indices: Optional[np.ndarray] = None, device: Optional[torch.device] = None) -> "StreamingCanonicalTransform":
+    def fit(
+        self,
+        X,
+        tf_indices: Optional[np.ndarray] = None,
+        device: Optional[torch.device] = None,
+        batch_ids: Optional[np.ndarray] = None,
+        n_batches: int = 0,
+    ) -> "StreamingCanonicalTransform":
         X = ensure_sliceable(X)
         N, G = X.shape
         self.n_cells = N
@@ -409,9 +416,19 @@ class StreamingCanonicalTransform:
                         libs_pool_all[s:e] = np.maximum(blk[:, exp_pool].sum(axis=1), 1.0)
                         lA_all[s:e] = np.log1p(blk[:, gA].sum(axis=1))
                         lB_all[s:e] = np.log1p(blk[:, gB].sum(axis=1))
-                if float(np.std(lA_all)) > 1e-8 and float(np.std(lB_all)) > 1e-8:
-                    r_raw = float(np.corrcoef(lA_all, lB_all)[0, 1])
-                    r_sb = float(np.clip(max(0.0, r_raw * r_raw - 9.0 / max(N, 1)) / max(r_raw, 1e-8), 0.0, 1.0)) if r_raw > 0.0 else 0.0
+                use_batch_eb = (batch_ids is not None and n_batches >= 2)
+                if use_batch_eb:
+                    b_cnt_rho = np.maximum(np.bincount(batch_ids, minlength=n_batches).astype(np.float64), 1.0)
+                    lA_eval = lA_all - (np.bincount(batch_ids, weights=lA_all, minlength=n_batches) / b_cnt_rho)[batch_ids]
+                    lB_eval = lB_all - (np.bincount(batch_ids, weights=lB_all, minlength=n_batches) / b_cnt_rho)[batch_ids]
+                    n_rho_eff = max(N - n_batches, 1)
+                else:
+                    lA_eval = lA_all
+                    lB_eval = lB_all
+                    n_rho_eff = max(N, 1)
+                if float(np.std(lA_eval)) > 1e-8 and float(np.std(lB_eval)) > 1e-8:
+                    r_raw = float(np.corrcoef(lA_eval, lB_eval)[0, 1])
+                    r_sb = float(np.clip(max(0.0, r_raw * r_raw - 9.0 / n_rho_eff) / max(r_raw, 1e-8), 0.0, 1.0)) if r_raw > 0.0 else 0.0
                     self.rho_lib = float(np.clip((2.0 * r_sb) / (1.0 + r_sb), 0.0, 1.0))
             else:
                 for s in range(0, N, cs):
@@ -447,10 +464,14 @@ class StreamingCanonicalTransform:
                 if is_sp_ref:
                     del sub_ref_csc
 
+                use_batch_eb = (batch_ids is not None and n_batches >= 2)
                 if use_gpu:
                     se_t = torch.zeros(G, dtype=torch.float64, device=device)
                     se2_t = torch.zeros(G, dtype=torch.float64, device=device)
                     sye_t = torch.zeros(G, dtype=torch.float64, device=device)
+                    se_b_t = torch.zeros((n_batches, G), dtype=torch.float64, device=device) if use_batch_eb else None
+                    sy_b_t = torch.zeros((n_batches, G), dtype=torch.float64, device=device) if use_batch_eb else None
+                    bid_gpu = torch.tensor(batch_ids, dtype=torch.long, device=device) if use_batch_eb else None
                     pm_t = torch.tensor(self.pool_mask, dtype=torch.float32, device=device)
                     ml_t = torch.tensor(self.med_log_lgo, dtype=torch.float32, device=device)
                     for s in range(0, N, cs):
@@ -459,15 +480,24 @@ class StreamingCanonicalTransform:
                         lpt = torch.from_numpy(libs_pool_all[s:e, None].astype(np.float32)).to(device)
                         lgo = torch.clamp(lpt - bt * pm_t[None, :], min=1.0)
                         eg64 = torch.exp(float(self.rho_lib) * (torch.log(lgo) - ml_t[None, :])).double()
+                        bt64 = bt.double()
                         se_t += eg64.sum(dim=0)
                         se2_t += (eg64 ** 2).sum(dim=0)
-                        sye_t += (bt.double() * eg64).sum(dim=0)
-                        del bt, lpt, lgo, eg64
+                        sye_t += (bt64 * eg64).sum(dim=0)
+                        if use_batch_eb and se_b_t is not None and sy_b_t is not None and bid_gpu is not None:
+                            bid_c = bid_gpu[s:e]
+                            se_b_t.index_add_(0, bid_c, eg64)
+                            sy_b_t.index_add_(0, bid_c, bt64)
+                        del bt, bt64, lpt, lgo, eg64
                     sum_e, sum_e2, sum_ye = se_t.cpu().numpy(), se2_t.cpu().numpy(), sye_t.cpu().numpy()
+                    sum_e_b = se_b_t.cpu().numpy() if se_b_t is not None else None
+                    sum_y_b = sy_b_t.cpu().numpy() if sy_b_t is not None else None
                 else:
                     sum_e = np.zeros(G, dtype=np.float64)
                     sum_e2 = np.zeros(G, dtype=np.float64)
                     sum_ye = np.zeros(G, dtype=np.float64)
+                    sum_e_b = np.zeros((n_batches, G), dtype=np.float64) if use_batch_eb else None
+                    sum_y_b = np.zeros((n_batches, G), dtype=np.float64) if use_batch_eb else None
                     for s in range(0, N, cs):
                         e = min(s + cs, N)
                         blk = _get_chunk_dense(X, s, e, dtype=np.float64)
@@ -477,15 +507,34 @@ class StreamingCanonicalTransform:
                         sum_e += ell_g.sum(axis=0)
                         sum_e2 += (ell_g ** 2).sum(axis=0)
                         sum_ye += (blk * ell_g).sum(axis=0)
+                        if use_batch_eb and sum_e_b is not None and sum_y_b is not None:
+                            nb_c = e - s
+                            ind = sp.csr_matrix(
+                                (np.ones(nb_c, dtype=np.float64), (batch_ids[s:e], np.arange(nb_c, dtype=np.int64))),
+                                shape=(n_batches, nb_c),
+                            )
+                            sum_e_b += ind @ ell_g
+                            sum_y_b += ind @ blk
 
-                ell_mu = sum_e / float(N)
-                ell_var = np.maximum(sum_e2 - float(N) * (ell_mu ** 2), 0.0)
-                cov_ye = sum_ye - float(N) * raw_mean * ell_mu
-                b_raw = np.where(ell_var > 1e-8, np.maximum(cov_ye / np.maximum(ell_var, 1e-8), 0.0), 0.0)
-                y_var_tot = np.maximum(col_sq - float(N) * (raw_mean ** 2), 0.0)
+                if use_batch_eb and sum_e_b is not None and sum_y_b is not None:
+                    b_cnt_eb = np.maximum(np.bincount(batch_ids, minlength=n_batches).astype(np.float64), 1.0)
+                    mu_e_b = sum_e_b / b_cnt_eb[:, None]
+                    mu_y_b = sum_y_b / b_cnt_eb[:, None]
+                    ell_var = np.maximum(sum_e2 - (b_cnt_eb[:, None] * (mu_e_b ** 2)).sum(axis=0), 0.0)
+                    cov_ye = sum_ye - (b_cnt_eb[:, None] * mu_y_b * mu_e_b).sum(axis=0)
+                    y_var_tot = np.maximum(col_sq - (b_cnt_eb[:, None] * (mu_y_b ** 2)).sum(axis=0), 0.0)
+                    dof_e = max(N - n_batches - 1, 1)
+                else:
+                    ell_mu = sum_e / float(N)
+                    ell_var = np.maximum(sum_e2 - float(N) * (ell_mu ** 2), 0.0)
+                    cov_ye = sum_ye - float(N) * raw_mean * ell_mu
+                    y_var_tot = np.maximum(col_sq - float(N) * (raw_mean ** 2), 0.0)
+                    dof_e = max(N - 2, 1)
+                ell_var_ok = ell_var > np.maximum(1e-8, 1e-10 * sum_e2)
+                b_raw = np.where(ell_var_ok, np.maximum(cov_ye / np.maximum(ell_var, 1e-8), 0.0), 0.0)
                 rss_e = np.maximum(y_var_tot - 2.0 * b_raw * cov_ye + (b_raw ** 2) * ell_var, 1e-12)
-                se_b = np.sqrt((rss_e / max(N - 2, 1)) / np.maximum(ell_var, 1e-8))
-                t_b = np.where((ell_var > 1e-8) & (se_b > 1e-12), b_raw / np.maximum(se_b, 1e-12), 0.0)
+                se_b = np.sqrt((rss_e / float(dof_e)) / np.maximum(ell_var, 1e-8))
+                t_b = np.where(ell_var_ok & (se_b > 1e-12), b_raw / np.maximum(se_b, 1e-12), 0.0)
                 self.js_b = np.clip(1.0 - 9.0 / np.maximum(t_b ** 2, 1e-12), 0.0, 1.0)
             else:
                 self.med_log_lgo = np.zeros(G, dtype=np.float64)

@@ -1288,8 +1288,10 @@ def fit_nomos_core(
         raise ValueError(f"pseudotime length ({len(pseudotime)}) does not match number of cells ({N_all}).")
     if split_labels is not None and len(split_labels) != N_all:
         raise ValueError(f"split_key length ({len(split_labels)}) does not match number of cells ({N_all}).")
-    if batch_labels is not None and len(batch_labels) != N_all:
-        raise ValueError(f"batch_key/donor_key length ({len(batch_labels)}) does not match number of cells ({N_all}).")
+    if batch_labels is not None:
+        batch_labels = np.asarray(batch_labels).reshape(-1)
+        if len(batch_labels) != N_all:
+            raise ValueError(f"batch_key/donor_key length ({len(batch_labels)}) does not match number of cells ({N_all}).")
     if group_labels is not None and len(group_labels) != N_all:
         raise ValueError(f"groupby length ({len(group_labels)}) does not match number of cells ({N_all}).")
     if perturbation_labels is not None and len(perturbation_labels) != N_all:
@@ -1321,7 +1323,23 @@ def fit_nomos_core(
 
     N, G = X.shape
     cs = _adaptive_chunk_size(chunk_size, G)
-    transform = StreamingCanonicalTransform(chunk_size=cs, seed=seed).fit(X, tf_indices=tf_idx, device=dev)
+
+    # Exact within-group batch/donor encoding (used by exposure EB, Grams, cyclic flow, and epistasis)
+    batch_ids = None
+    n_batches = 0
+    batch_counts = None
+    batch_uniq = None
+    if batch_labels is not None:
+        b_uniq, b_inv, b_cnt = np.unique(batch_labels, return_inverse=True, return_counts=True)
+        if len(b_cnt) >= 2:
+            batch_uniq = b_uniq
+            batch_ids = b_inv.astype(np.int64)
+            n_batches = len(b_cnt)
+            batch_counts = b_cnt.astype(np.float64)
+
+    transform = StreamingCanonicalTransform(chunk_size=cs, seed=seed).fit(
+        X, tf_indices=tf_idx, device=dev, batch_ids=batch_ids, n_batches=n_batches
+    )
     kappa = transform.kappa_shot
     active_mask = transform.active_mask
     if not np.any(active_mask):
@@ -1347,21 +1365,8 @@ def fit_nomos_core(
     act_t = torch.tensor(active_mask, dtype=torch.bool, device=dev)
     tf_act_t = torch.tensor(active_mask[tf_idx], dtype=torch.bool, device=dev)
 
-    # Exact within-group batch/donor encoding (for closed-form rank-D Gram downdate!)
-    batch_ids = None
-    n_batches = 0
-    batch_counts = None
-    batch_uniq = None
-    if batch_labels is not None:
-        b_uniq, b_inv, b_cnt = np.unique(batch_labels, return_inverse=True, return_counts=True)
-        if len(b_cnt) >= 2:
-            batch_uniq = b_uniq
-            batch_ids = b_inv.astype(np.int64)
-            n_batches = len(b_cnt)
-            batch_counts = b_cnt.astype(np.float64)
-
     # Balanced group-aware split mask for Mirror e-BH, epistasis CV, and cyclic CV
-    eff_split_labels = split_labels if split_labels is not None else batch_labels
+    eff_split_labels = split_labels if split_labels is not None else (batch_labels if n_batches > 0 else None)
     is_h1_all = None
     if compute_fdr and N >= 4:
         if eff_split_labels is not None:
@@ -1416,7 +1421,7 @@ def fit_nomos_core(
             diag_h1 = torch.zeros(G, dtype=torch.float64, device=dev)
             n_h1, n_h2 = 0, 0
 
-    cloud_idx = np.linspace(0, N - 1, min(N, 512), dtype=int)
+    cloud_idx = np.unique(np.linspace(0, N - 1, min(N, 512), dtype=int))
     cloud_set = set(cloud_idx.tolist())
     cloud_rows = []
 
@@ -2289,34 +2294,58 @@ def fit_nomos_core(
     # ------------------------------------------------------------------
     # Keep cyclic buffer <= 64M floats (~256 MB GPU-resident!) via evenly spaced stratification when N*T > 64M
     N_cyc = min(N, max(32_768, int(64_000_000 // max(T, 1))))
-    cyc_idx = np.linspace(0, N - 1, N_cyc, dtype=int) if N > N_cyc else None
+    cyc_idx = np.unique(np.linspace(0, N - 1, N_cyc, dtype=int)) if N > N_cyc else None
+    N_cyc = int(len(cyc_idx)) if cyc_idx is not None else N
     cyc_set = set(cyc_idx.tolist()) if cyc_idx is not None else None
     Z_tf_cyc = np.empty((N_cyc, T), dtype=np.float32)
     Ub_cyc = np.empty((N_cyc, K_star), dtype=np.float32) if K_star > 0 else None
+    need_raw_batch_means = (n_batches > 0 and batch_ids is not None and kappa < 1.0)
+    sum_b_raw_tf = torch.zeros((n_batches, T), dtype=torch.float64, device=dev) if need_raw_batch_means else None
     cyc_pos = 0
     for s0 in range(0, N, cs):
         s1 = min(s0 + cs, N)
         if cyc_set is not None:
             loc_i = [i - s0 for i in range(s0, s1) if i in cyc_set]
-            if not loc_i:
+            if not loc_i and sum_b_raw_tf is None:
                 continue
-            loc_t = torch.tensor(loc_i, dtype=torch.long, device=dev)
+            loc_t = torch.tensor(loc_i, dtype=torch.long, device=dev) if loc_i else None
         else:
             loc_t = None
         Zb_raw = transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=False, return_pert=False)
-        Z_out_b = Zb_raw[loc_t][:, tf_t] if loc_t is not None else Zb_raw[:, tf_t]
-        nb_c = int(Z_out_b.shape[0])
-        Z_tf_cyc[cyc_pos : cyc_pos + nb_c] = Z_out_b.detach().cpu().numpy()
-        if K_star > 0 and Ub_cyc is not None:
-            Zb_can = Zb_raw if kappa >= 1.0 else transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=False)
-            Zb_c = _center_chunk(Zb_can, s0, s1)
-            Ub = ((Zb_c[loc_t][:, ntf_t] if loc_t is not None else Zb_c[:, ntf_t]) @ V_k) / S_k[None, :]
-            Ub_cyc[cyc_pos : cyc_pos + nb_c] = Ub.detach().cpu().numpy()
-            if Zb_can is not Zb_raw:
-                del Zb_can
-            del Zb_c, Ub
-        cyc_pos += nb_c
-        del Zb_raw, Z_out_b
+        if sum_b_raw_tf is not None and batch_ids is not None:
+            bid_c = torch.tensor(batch_ids[s0:s1], dtype=torch.long, device=dev)
+            sum_b_raw_tf.index_add_(0, bid_c, Zb_raw[:, tf_t].double())
+            del bid_c
+        if cyc_set is None or loc_t is not None:
+            Z_out_b = Zb_raw[loc_t][:, tf_t] if loc_t is not None else Zb_raw[:, tf_t]
+            nb_c = int(Z_out_b.shape[0])
+            Z_tf_cyc[cyc_pos : cyc_pos + nb_c] = Z_out_b.detach().cpu().numpy()
+            if K_star > 0 and Ub_cyc is not None:
+                Zb_can = Zb_raw if kappa >= 1.0 else transform.transform_chunk_torch(X, s0, s1, dev, apply_copula=True, return_pert=False)
+                Zb_c = _center_chunk(Zb_can, s0, s1)
+                Ub = ((Zb_c[loc_t][:, ntf_t] if loc_t is not None else Zb_c[:, ntf_t]) @ V_k) / S_k[None, :]
+                Ub_cyc[cyc_pos : cyc_pos + nb_c] = Ub.detach().cpu().numpy()
+                if Zb_can is not Zb_raw:
+                    del Zb_can
+                del Zb_c, Ub
+            cyc_pos += nb_c
+            del Z_out_b
+        del Zb_raw
+    assert cyc_pos == Z_tf_cyc.shape[0]
+    # Remove exact full-N per-batch means from Z_tf_cyc when batch_key/donor_key is provided
+    # (for kappa >= 1.0, Zb_raw == Zb_can so Pass 1's mu_batch_d[:, tf_t] is already exact)
+    if n_batches > 0 and batch_ids is not None:
+        cyc_b = batch_ids[cyc_idx] if cyc_idx is not None else batch_ids
+        if sum_b_raw_tf is not None and b_cnt_t is not None:
+            mu_b_raw_np = (sum_b_raw_tf / b_cnt_t[:, None]).detach().cpu().numpy()
+            del sum_b_raw_tf
+        elif mu_batch_d is not None:
+            mu_b_raw_np = mu_batch_d[:, tf_t].detach().cpu().numpy()
+        else:
+            mu_b_raw_np = None
+        if mu_b_raw_np is not None:
+            Z_tf_cyc = (Z_tf_cyc.astype(np.float64) - mu_b_raw_np[cyc_b]).astype(np.float32)
+            del mu_b_raw_np
     # Project Z_tf_cyc orthogonally onto Ub in Zb_raw's own centered units (weighted by shrink_lava)
     if K_star > 0 and Ub_cyc is not None and shrink_lava is not None:
         Uc64 = Ub_cyc.astype(np.float64) - Ub_cyc.astype(np.float64).mean(axis=0, keepdims=True)
@@ -2704,6 +2733,9 @@ def fit_nomos_core(
         fdr_out = mirror_fdr_ebh(W1_mf, W2_mf, tf_idx, prior_weights=prior_weights, prior_mask=prior_mask, alpha=fdr_alpha)
 
     Z_cloud = np.concatenate(cloud_rows, axis=0) if cloud_rows else np.zeros((0, G), dtype=np.float32)
+    assert Z_cloud.shape[0] == len(cloud_idx)
+    if n_batches > 0 and batch_ids is not None and mu_batch_t is not None and Z_cloud.shape[0] > 0:
+        Z_cloud = (Z_cloud - mu_batch_t.detach().cpu().numpy()[batch_ids[cloud_idx]]).astype(np.float32)
     return {
         "W": W_struct.astype(np.float32),
         "W_pert": W_pert,
