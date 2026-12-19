@@ -1,4 +1,4 @@
-# nomos (v2.1.0)
+# nomos (v2.1.2)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/nomos/blob/main/paper/NOMOS.pdf)
 
@@ -28,7 +28,11 @@ Unlike correlational tree regressions (GRNBoost2, GENIE3) or cluster-wise linear
 5. **FDR control.** Split-half Mirror e-BH statistics, optionally reweighted by a soft `prior`.
 6. **Perturbation.** Exact steady-state knockdowns and activations, pairwise epistasis, and optional fusion of real CRISPR data via `perturbation_key`.
 
-## What's new in v2.1.0
+## What's new in v2.1.2
+
+- **Perturbation-fusion calibration:** replacing the 5-cell guide cutoff with a 2-cell minimum and control-variance-floored Bessel standard errors cuts false fusion on real Norman control-cell null guides from 50.2% / 34.9% / 14.8% (at 5 / 10 / 50 cells) to 0.10% / 0.00% / 0.00% and lifts held-out 50-cell Norman shift prediction (r = 0.249 vs 0.135). Details in [CHANGELOG.md](CHANGELOG.md).
+
+### Earlier in v2.1.0
 
 - Norman 2019 direction accuracy rises from 0.81 to 0.85.
 - Observational Norman shift correlations rise to +0.139 single, +0.218 double and +0.104 epistasis (from +0.116 / +0.190 / +0.099).
@@ -105,7 +109,7 @@ Networks are inferred from unperturbed control cells only, then scored against m
 | **nomos**, controls only (62 singles, 74 doubles) | **+0.139** | **+0.218** | **+0.104** |
 | CellOracleRidge, controls only | +0.087 | +0.155 | +0.090 |
 | Lasso, controls only | +0.077 | +0.151 | +0.094 |
-| **nomos** + measured singles via `perturbation_key` (held-out 74 doubles) | +0.796 | +0.802 | +0.239 |
+| **nomos** + measured singles via `perturbation_key` (held-out 74 doubles) | +0.791 | +0.799 | +0.241 |
 
 ### 21 development and 9 held-out datasets (EPR / AUPRC ratio)
 
@@ -170,7 +174,7 @@ Multi-seed FDP rows are v2.0.0 (45 runs, 100% recall).
 | Ridge penalty search | 24-point log-grid [10^-2.5, 10^3] × median s² + 3-point refinement; shared 20-point grid [10^-3.5, 10^2.5] | Scale-invariant GCV ridge |
 | Robust regression | 5 Huber steps (c = 1.345), up to 45 Cauchy steps (c = 2.385), tol 1e-4 | Positive robust weights, tiled to ≤ 32M floats per block |
 | Cyclic flow and velocity | 10⁻⁴ float32 margin, 8 power-iteration gradient steps; learning rate 0.06 / sqrt(max(T/4, 1)); up to 100 flow + 60 noise-refit steps; max blend 0.5; velocity neighbors min(max(15, round(√N)), 128) | Contractive cyclic direction and velocity fusion |
-| Interventional fusion | Prior precision I; minimum 5 cells per perturbation | Bayesian MAP update of the mutilated SEM |
+| Interventional fusion | Prior precision I; minimum 2 cells per perturbation (Bessel-corrected variance floored by control variance) | Bayesian MAP update of the mutilated SEM |
 | Cell states and epistasis | ≤ 32 manifold dims; ≤ min(16, 64M/(TG)) states, min ESS max(4T, 250), up to 50 Lloyd steps; ≤ 32 TF dims, ≤ 20 epistasis ranks, ridge 10⁻⁴ N | Bounded-memory states and null-calibrated epistasis |
 | Perturbation propagator | A ← A · tanh(ρ)/ρ | Monotone spectral contraction; exact clamped steady-state solve |
 
@@ -184,7 +188,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026nomos,
   author  = {Tarashansky, Alexander},
   title   = {nomos: Causal Gene Regulatory Network Inference and In-Silico Perturbation for Single-Cell Transcriptomics},
-  version = {2.1.0},
+  version = {2.1.2},
   year    = {2026},
   url     = {https://github.com/openevidence/nomos}
 }

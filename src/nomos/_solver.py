@@ -2632,7 +2632,7 @@ def fit_nomos_core(
                 continue
             p_idx = np.where(pert_arr == p_lbl)[0]
             n_p = len(p_idx)
-            if n_p < 5:
+            if n_p < 2:
                 continue
             Xp_sub = ensure_sliceable(X_full_ref[p_idx])
             if batch_labels_all is not None and n_batches > 0 and mu_b_can_np is not None and var_batch_np is not None and mu_b_po is not None and var_b_po is not None:
@@ -2663,11 +2663,14 @@ def fit_nomos_core(
                 w_b = (p_b_cnt[valid_b] * batch_counts[valid_b]) / (p_b_cnt[valid_b] + batch_counts[valid_b])
                 ws_b = float(w_b.sum())
                 mu_pc = p_b_sc[valid_b] / p_b_cnt[valid_b, None]
-                vr_pc = np.maximum(p_b_qc[valid_b] / p_b_cnt[valid_b, None] - mu_pc ** 2, 1e-6)
+                b_dof = np.maximum(p_b_cnt[valid_b, None] - 1.0, 1.0)
+                vr_pc_u = np.maximum(p_b_qc[valid_b] - p_b_cnt[valid_b, None] * (mu_pc ** 2), 0.0) / b_dof
+                vr_pc = np.maximum(vr_pc_u, var_batch_np[valid_b])
                 diff_can = ((w_b[:, None] * (mu_pc - mu_b_can_np[valid_b])).sum(axis=0) / ws_b) / ctrl_sd_can
                 se_can = np.sqrt(np.maximum(((w_b[:, None] ** 2) * (vr_pc / p_b_cnt[valid_b, None] + var_batch_np[valid_b] / batch_counts[valid_b, None])).sum(axis=0) / (ws_b ** 2), 1e-12)) / ctrl_sd_can
                 mu_pp = p_b_sp[valid_b] / p_b_cnt[valid_b, None]
-                vr_pp = np.maximum(p_b_qp[valid_b] / p_b_cnt[valid_b, None] - mu_pp ** 2, 1e-6)
+                vr_pp_u = np.maximum(p_b_qp[valid_b] - p_b_cnt[valid_b, None] * (mu_pp ** 2), 0.0) / b_dof
+                vr_pp = np.maximum(vr_pp_u, var_b_po[valid_b])
                 diff_po = ((w_b[:, None] * (mu_pp - mu_b_po[valid_b])).sum(axis=0) / ws_b) / ctrl_sd_po
                 se_po = np.sqrt(np.maximum(((w_b[:, None] ** 2) * (vr_pp / p_b_cnt[valid_b, None] + var_b_po[valid_b] / batch_counts[valid_b, None])).sum(axis=0) / (ws_b ** 2), 1e-12)) / ctrl_sd_po
             else:
@@ -2681,10 +2684,12 @@ def fit_nomos_core(
                     sc_p += zc_b.sum(dim=0).detach().cpu().numpy(); qc_p += (zc_b ** 2).sum(dim=0).detach().cpu().numpy()
                     sp_p += zp_d.sum(dim=0).detach().cpu().numpy(); qp_p += (zp_d ** 2).sum(dim=0).detach().cpu().numpy()
                     del zc_b, zp_b, zp_d
-                mu_pc = sc_p / float(n_p); vr_pc = np.maximum(qc_p / float(n_p) - mu_pc ** 2, 1e-6)
+                mu_pc = sc_p / float(n_p)
+                vr_pc = np.maximum(np.maximum(qc_p - float(n_p) * (mu_pc ** 2), 0.0) / float(n_p - 1), ctrl_var_can)
                 diff_can = (mu_pc - ctrl_mu_can) / ctrl_sd_can
                 se_can = np.sqrt(vr_pc / float(n_p) + ctrl_var_can / float(N)) / ctrl_sd_can
-                mu_pp = sp_p / float(n_p); vr_pp = np.maximum(qp_p / float(n_p) - mu_pp ** 2, 1e-6)
+                mu_pp = sp_p / float(n_p)
+                vr_pp = np.maximum(np.maximum(qp_p - float(n_p) * (mu_pp ** 2), 0.0) / float(n_p - 1), ctrl_var_po)
                 diff_po = (mu_pp - ctrl_mu_po) / ctrl_sd_po
                 se_po = np.sqrt(vr_pp / float(n_p) + ctrl_var_po / float(N)) / ctrl_sd_po
 

@@ -1178,3 +1178,60 @@ def test_single_batch_key_preserves_mirror_ebh():
     with pytest.warns(UserWarning, match="Split-half Mirror e-BH"):
         r_s1 = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(6)), split_key=np.zeros(400, dtype=int), compute_fdr=True)
     assert r_s1.qvalues is None and r_s1.selected is None
+
+
+def test_perturbation_fusion_small_guide_no_cliff_and_null_safe():
+    """Verify perturbation_key fusion operates smoothly down to n_p=2 (no n_p<5 cliff) without small-sample null inflation."""
+    rng = np.random.default_rng(123)
+    N_ctrl, G, T = 600, 40, 6
+    genes = [f"G{i}" for i in range(G)]
+    Xc = rng.normal(size=(N_ctrl, G)).astype(np.float32)
+    r_ctrl = nomos.Nomos(device="cpu", seed=42).fit(Xc, gene_names=genes, tf_names=genes[:T], compute_fdr=False)
+
+    # Strong knockdown recovers target smoothly at n_p = 2, 3, 4 (previously dropped to 0 for n_p < 5)
+    for n_p in (2, 3, 4):
+        Xp = rng.normal(0.0, 0.3, size=(n_p, G)).astype(np.float32)
+        Xp[:, 0] -= 4.0
+        Xp[:, 15] -= 3.5
+        rp = nomos.Nomos(device="cpu", seed=42).fit(
+            np.vstack([Xc, Xp]),
+            gene_names=genes,
+            tf_names=genes[:T],
+            perturbation_key=np.array(["NT"] * N_ctrl + ["G0"] * n_p),
+            control_label="NT",
+            compute_fdr=False,
+        )
+        assert rp.weights[0, 15] > 0.35, f"Small-guide strong KD dropped at n_p={n_p}: {rp.weights[0, 15]:.4f}"
+
+    # Batch-stratified n_p = 4 (2 cells in each of 2 batches) also fuses cleanly
+    bl = np.array(["B0"] * (N_ctrl // 2) + ["B1"] * (N_ctrl // 2) + ["B0", "B0", "B1", "B1"])
+    Xp4 = rng.normal(0.0, 0.3, size=(4, G)).astype(np.float32)
+    Xp4[:, 0] -= 4.0
+    Xp4[:, 15] -= 3.5
+    rp_b = nomos.Nomos(device="cpu", seed=42).fit(
+        np.vstack([Xc, Xp4]),
+        gene_names=genes,
+        tf_names=genes[:T],
+        perturbation_key=np.array(["NT"] * N_ctrl + ["G0"] * 4),
+        control_label="NT",
+        batch_key=bl,
+        compute_fdr=False,
+    )
+    assert rp_b.weights[0, 15] > 0.35, f"Batch-stratified n_p=4 strong KD dropped: {rp_b.weights[0, 15]:.4f}"
+
+    # Conservative control-variance floor prevents small-sample t-inflation on noisy null guides
+    fired = 0
+    for sd in range(30):
+        rg = np.random.default_rng(900 + sd)
+        Xp_null = rg.normal(size=(2, G)).astype(np.float32)
+        rn = nomos.Nomos(device="cpu", seed=42).fit(
+            np.vstack([Xc, Xp_null]),
+            gene_names=genes,
+            tf_names=genes[:T],
+            perturbation_key=np.array(["NT"] * N_ctrl + ["G0"] * 2),
+            control_label="NT",
+            compute_fdr=False,
+        )
+        if float(np.max(np.abs(rn.weights - r_ctrl.weights))) > 1e-6:
+            fired += 1
+    assert fired <= 1, f"Small-sample null guide inflated false injections at n_p=2: {fired}/30"

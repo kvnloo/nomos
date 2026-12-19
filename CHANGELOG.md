@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.1.2 (2026-12-19)
+
+- Replaced the 5-cell minimum perturbation cutoff in `perturbation_key` fusion with the 2-cell sample-variance minimum and Bessel-corrected perturbed variance floored by the control variance across all guide sizes.
+- Reduced false interventional fusion on real Norman 2019 control-cell null guides from 50.2% / 34.9% / 14.8% (at 5 / 10 / 50 cells) to 0.10% / 0.00% / 0.00%, lifting held-out 50-cell Norman shift prediction (r = 0.249 vs 0.135 unstratified; 0.143 vs 0.076 stratified) while keeping all observational benchmarks bit-identical.
+- Updated Norman 2019 `perturbation_key` + `batch_key="gemgroup"` (62 singles, held-out 74 doubles) to single +0.791, double +0.799, epistasis +0.241 (v2.1.1: +0.796 / +0.802 / +0.239).
+
 ## v2.1.1 (2026-12-17)
 
 - Fixed `batch_key`/`donor_key` consistency in exposure shrinkage, Pass-3 cyclic flow, epistasis cloud, and single-batch Mirror e-BH (#3, @birnayt).
