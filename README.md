@@ -12,19 +12,28 @@ https://github.com/user-attachments/assets/660e1f7b-fced-461d-8e43-ec10849a3294
 
 Unlike correlational tree regressions (GRNBoost2, GENIE3) or cluster-wise linear regressions (CellOracle), `nomos` removes hidden confounders and donor effects, controls false discoveries, and simulates knockdowns and activations.
 
+
+## Known issues (2.1.2)
+
+- **Significant edge set changes with the random seed:** While point-estimate weights `W` are nearly deterministic (max `|W_s - W_42|` <= 1.41e-7 on Papalexi 400-gene counts), split-half Mirror e-BH `q <= 0.05` call sets swing sharply with the seed. On Papalexi 400-gene real counts across 5 seeds (0, 1, 2, 7, 42), the number of called edges is **0, 38, 30, 28, and 26** (lowest Jaccard overlap **0.000** vs. seed 42; 1 − Jaccard 30.3%–100.0%). On full Papalexi (1,761 genes, seeds 42/43/44), calls are 89, 139, and 176; on DREAM5 Net 1 (seeds 42/43/44), 17,475, 13,798, and 14,202 (range 3,677).
+- **Significant edge set changes with cell (row) order:** Column shuffles are exact (0 of 10,450 flips, max `|dW|` = 0.0), and row shuffles keep `W` within 2.03e-7 on Papalexi counts, but row shuffles flip **17, 15, and 9 of 10,450** FDR calls across 3 seeds (Jaccard overlap **0.5278, 0.5833, and 0.7097** — a 29.0%–47.2% overlap drop).
+- **Depth-preserving null leaks at full scale:** On 6,000-cell subsets, depth-preserving Poisson(`L_i * p_g`) nulls give **0, 0, 0** false edges (across Norman 50 perturbed TFs, Papalexi, Jackson yeast, and BMMC). At full scale with hyper-abundant genes included as TFs, it leaks **67, 27, and 0 of 65,940** false edges on full 11,855-cell Norman (top 60 expressed genes) and **45 of 124,950** false edges on 20,000-cell BMMC (2,500 genes, streaming + matrix-free path; 39.8% rank-1 singular-value share in `W`). A wide sparse random count matrix (1,000 × 36,601 × 100 TFs, density 0.05) yields 24 of 3,660,000 false calls.
+- **Tiny control-batch false fusion & `batch_key` `None` error:** While 50-cell Norman null guides give 0 of 10 false fusion in each direction, a tiny 3-cell control batch (`n_b = 3, n_p = 2`) produces **4 of 20 (20%)** false fusion on Gaussian data and **3 of 20 (15%)** on Poisson data (tiny-DOF strata `N - D = 1` inflate max `|W|` to 13.88). Passing an object `batch_key` containing `None` raises an unhandled `TypeError`.
+- **FDR inflation and inverted direction on bulk microarray / DREAM:** On DREAM5 Net 1 (complete in-silico ground truth, 4,012 positives of 278,392), v2.1.2 calls 17,475 edges at `q <= 0.05`, of which 15,901 are outside the gold standard (**FDP 0.910**, PPV 0.090). On the 5 DREAM4 networks, edge direction accuracy is worse than chance (**0.285 to 0.386, mean 0.329**).
+
 ## Highlights
 
 - **#1 on all three real CRISPR Perturb-seq screens** (Norman 2019, Adamson 2016, held-out Replogle 2022) in both EPR and AUPRC ratio: 2.8×–5.2× GRNBoost2 and 2.0×–3.3× PIDC in EPR.
 - **Best in-silico perturbation prediction** on real Norman 2019 single, double and non-additive epistatic shifts.
-- **0 false calls** on all 5 pure and real-count null suites, including shuffled Norman 2019.
+- **0 false calls** on the 5 named internal null suites and 6,000-cell depth-preserving Poisson subsets (for full-scale leaks and seed/row variance in FDR calls, see Known issues).
 - **Human-atlas scale:** a full transcriptome (500k cells × 35,000 genes × 1,600 TFs) runs in 391.0 s on one H100 and fits a 16 GB GPU.
 
 ## How it works
 
 1. **Count-aware input.** A smooth detector blends exposure normalization for raw counts with a Gaussian copula for continuous inputs, so raw counts, `log1p`, fractional counts and backed `h5ad` all work.
-2. **Confounder removal.** One Gavish–Donoho spectral threshold strips shared latent factors at any gene count. `batch_key` / `donor_key` remove donor effects exactly.
+2. **Confounder removal.** One Gavish–Donoho spectral threshold strips shared latent factors at any gene count. `batch_key` / `donor_key` remove measured donor effects (note: do not pass `None` inside an object `batch_key`, and avoid tiny 3-cell control batches; see Known issues).
 3. **Leave-self-out ridge.** Closed-form TF → target regression, with an optional hard `prior_mask` enforced inside the regression.
-4. **Direction.** A contractive cyclic flow, plus optional `pseudotime` velocity, orients edges.
+4. **Direction.** A contractive cyclic flow, plus optional `pseudotime` velocity, orients edges (strong on single-cell Perturb-seq screens; worse than chance on DREAM4 bulk microarray networks — see Known issues).
 5. **FDR control.** Split-half Mirror e-BH statistics, optionally reweighted by a soft `prior`.
 6. **Perturbation.** Exact steady-state knockdowns and activations, pairwise epistasis, and optional fusion of real CRISPR data via `perturbation_key`.
 
@@ -85,6 +94,18 @@ tcell_ko = model.simulate_perturbation({"GATA3": -2.0}, state="T_cell")
 On CPU-only servers, set `OMP_NUM_THREADS` explicitly (for example 4 to 16) to avoid thread oversubscription.
 
 ## Benchmarks
+
+### Independent 13-Dataset Open Benchmark (v2.1.2, Audited)
+
+On 13 untouched primary open datasets (8 DREAM4/DREAM5 continuous/microarray networks + 5 real single-cell and Perturb-seq screens; `nomos-grn==2.1.2` from PyPI, H100 CUDA, open-source incumbents only; `rel_tol = 2%`, `abs_tol = 0.01`). Across all 17 runs (incl. 3 quarantined stubs and 1 dev-sanity check), `nomos` had **0 timeouts** (max 80.7 s on Replogle K562 essential; 26.3 s on 69,249-cell NeurIPS BMMC), while CPU incumbents recorded **14 timeouts** (`GENIE3`: 7 at 600 s, `PORTIA`: 5 at 300 s, `GRNBoost2`: 2 at 1,200 s). Large-dataset rankings are therefore strictly *among incumbents that finished*:
+
+- **Wins — Large single-cell & Perturb-seq screens (first among finishers):** #1 in EPR on Frangieh melanoma IFN-γ Perturb-CITE-seq (EPR 18.82, AUPRC ratio 9.78, AUROC 0.862, dir 0.868; `PORTIA` & `GENIE3` timed out), Replogle K562 essential (6.05 / 3.16 / 0.708 / 0.778; `PORTIA`, `GRNBoost2`, `GENIE3` timed out), NeurIPS 2021 multi-donor BMMC vs. CollecTRI (9.55 / 3.06; `PORTIA`, `GRNBoost2`, `GENIE3` timed out), and Jackson 2020 yeast scRNA-seq (EPR 3.16 vs. `CellOracleRidge` 2.28; `PORTIA` & `GENIE3` timed out); on Papalexi THP-1 ECCITE-seq, #1 on AUPRC ratio/AUROC/dir (5.37 / 0.808 / 0.889; 3rd on EPR 8.06 vs. Pearson 8.53, Spearman 8.37).
+- **Overall vs. best finishing incumbent across all 13 datasets:** behind on most — **EPR 4W/0T/9L**, **AUPRC ratio 4W/0T/9L**, **AUROC 3W/1T/9L**, and **direction accuracy 5W/0T/8L** (against directed incumbents `PORTIA`, `CellOracleRidge`, `GRNBoost2`, `GENIE3`).
+- **Losses — All 8 DREAM4 and DREAM5 continuous/microarray networks:** Behind `PORTIA` on **all 8 of 8** (`0W/0T/8L` across DREAM4 1–5 and DREAM5 Net 1/3/4 on EPR: 12.80 vs. 27.95, 10.20 vs. 14.06, 2.72 vs. 3.69, plus AUPRC ratio and AUROC), and `0W/0T/5L` on DREAM4 vs. `GENIE3`, `GRNBoost2`, `ppcor`, Pearson, and Spearman, with edge direction worse than chance on DREAM4 (0.285–0.386, mean 0.329).
+- **Clean nulls:** 3-size constant-density structureless ladder (4k×2k, 10k×2.5k, 20k×2.5k Gaussian, NB counts, and `log1p`) all passed 0/N.
+
+---
+
 
 All v2.1.0 numbers come from one frozen-code run with no tuning changes across all 30 datasets. Rows marked v2.0.0 are carried over from the previous release run.
 
