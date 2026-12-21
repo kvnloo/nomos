@@ -99,8 +99,17 @@ def _extract_obs_column(data, key_or_arr, arg_name: str, dtype=None) -> Optional
         if not hasattr(data, "obs") or key_or_arr not in data.obs:
             raise KeyError(f"{arg_name} column {key_or_arr!r} not found in adata.obs.")
         arr = data.obs[key_or_arr]
-        return np.asarray(arr, dtype=dtype) if dtype is not None else np.asarray(arr)
-    return np.asarray(key_or_arr, dtype=dtype) if dtype is not None else np.asarray(key_or_arr)
+    else:
+        arr = key_or_arr
+    if dtype is None:
+        return np.asarray(arr)
+    is_float = np.issubdtype(np.dtype(dtype), np.floating)
+    if isinstance(arr, (pd.Series, pd.Index, pd.api.extensions.ExtensionArray)):
+        return arr.to_numpy(dtype=dtype, na_value=np.nan) if is_float else arr.to_numpy(dtype=dtype)
+    raw = np.asarray(arr)
+    if is_float and raw.dtype == object:
+        return np.array([np.nan if (v is None or v is pd.NA) else v for v in raw.ravel()], dtype=dtype).reshape(raw.shape)
+    return np.asarray(raw, dtype=dtype)
 
 
 @dataclass
