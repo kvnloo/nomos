@@ -18,6 +18,7 @@ from functools import partial
 from typing import Optional
 
 import numpy as np
+import pandas as pd
 import scipy.sparse as sp
 import torch
 import torch.nn.functional as F
@@ -59,17 +60,24 @@ def _eb_batch_prior_dof(var_b: np.ndarray, var_pool: np.ndarray, c_dof: float) -
     return float(min(max(2.0 * x, 0.0), 1e6))
 
 
+def _is_missing_label(v: object) -> bool:
+    return (
+        v is None or v is pd.NA or v is pd.NaT
+        or (isinstance(v, (float, np.floating)) and math.isnan(float(v)))
+        or (isinstance(v, np.datetime64) and bool(np.isnat(v)))
+    )
+
+
 def _sanitize_group_labels(labels: np.ndarray) -> np.ndarray:
-    """Safely normalize group/batch labels so object arrays containing None or NaN never raise TypeError in np.unique."""
+    """Normalize group/batch/perturbation labels so None/NaN/pd.NA/NaT stay hashable and sortable."""
     arr = np.asarray(labels).reshape(-1)
-    if arr.dtype == object:
-        out = np.empty(arr.shape[0], dtype=object)
-        for i, v in enumerate(arr):
-            if v is None or (isinstance(v, (float, np.floating)) and math.isnan(float(v))):
-                out[i] = "__nomos_missing__"
-            else:
-                out[i] = str(v)
-        return out
+    needs_sanitize = (
+        arr.dtype == object
+        or (np.issubdtype(arr.dtype, np.floating) and bool(np.isnan(arr).any()))
+        or (np.issubdtype(arr.dtype, np.datetime64) and bool(np.isnat(arr).any()))
+    )
+    if needs_sanitize:
+        return np.array(["__nomos_missing__" if _is_missing_label(v) else str(v) for v in arr], dtype=object)
     return arr
 
 
@@ -1337,19 +1345,31 @@ def fit_nomos_core(
         group_labels = _sanitize_group_labels(group_labels)
         if len(group_labels) != N_all:
             raise ValueError(f"groupby length ({len(group_labels)}) does not match number of cells ({N_all}).")
-    if perturbation_labels is not None and len(perturbation_labels) != N_all:
-        raise ValueError(f"perturbation_key length ({len(perturbation_labels)}) does not match number of cells ({N_all}).")
-
     # Optional interventional Perturb-seq separation: fit observational model on control cells,
     # then fuse exact empirical-Bayes shrunk interventional TF contrasts!
     X_full_ref = X
     batch_labels_all = np.asarray(batch_labels) if batch_labels is not None else None
-    pert_arr = np.asarray(perturbation_labels) if perturbation_labels is not None else None
+    pert_arr = None
+    ctrl_lbl = control_label
+    if perturbation_labels is not None:
+        raw_pert = np.asarray(perturbation_labels).reshape(-1)
+        if len(raw_pert) != N_all:
+            raise ValueError(f"perturbation_key length ({len(raw_pert)}) does not match number of cells ({N_all}).")
+        pert_arr = _sanitize_group_labels(raw_pert)
     ctrl_mask = None
     if pert_arr is not None:
         if control_label is None:
             raise ValueError("control_label must be specified when perturbation_key is provided.")
-        ctrl_mask = (pert_arr == control_label)
+        if pert_arr.dtype == object:
+            v_ctrl = (
+                raw_pert.dtype.type(control_label)
+                if (raw_pert.dtype != object and np.issubdtype(raw_pert.dtype, np.floating)
+                    and isinstance(control_label, (int, float, np.number))
+                    and not isinstance(control_label, (bool, np.bool_)))
+                else control_label
+            )
+            ctrl_lbl = "__nomos_missing__" if _is_missing_label(v_ctrl) else str(v_ctrl)
+        ctrl_mask = (pert_arr == ctrl_lbl)
         n_ctrl = int(ctrl_mask.sum())
         if n_ctrl < 8:
             raise ValueError(f"Found only {n_ctrl} control cells matching control_label={control_label!r} (need >= 8).")
@@ -2698,7 +2718,7 @@ def fit_nomos_core(
         s_pos_rows: list[list[int]] = []
 
         for p_lbl in np.unique(pert_arr):
-            if p_lbl == control_label:
+            if p_lbl == ctrl_lbl or p_lbl == "__nomos_missing__":
                 continue
             p_str = str(p_lbl)
             if p_str in tf_name_to_pos:
