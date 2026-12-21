@@ -1,4 +1,4 @@
-# nomos (v2.1.2)
+# nomos (v2.1.3)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/nomos/blob/main/paper/NOMOS.pdf)
 
@@ -13,12 +13,12 @@ https://github.com/user-attachments/assets/660e1f7b-fced-461d-8e43-ec10849a3294
 Unlike correlational tree regressions (GRNBoost2, GENIE3) or cluster-wise linear regressions (CellOracle), `nomos` removes hidden confounders and donor effects, controls false discoveries, and simulates knockdowns and activations.
 
 
-## Known issues (2.1.2)
+## Known issues (2.1.3)
 
 - **Significant edge set changes with the random seed:** While point-estimate weights `W` are nearly deterministic (max `|W_s - W_42|` <= 1.41e-7 on Papalexi 400-gene counts), split-half Mirror e-BH `q <= 0.05` call sets swing sharply with the seed. On Papalexi 400-gene real counts across 5 seeds (0, 1, 2, 7, 42), the number of called edges is **0, 38, 30, 28, and 26** (lowest Jaccard overlap **0.000** vs. seed 42; 1 − Jaccard 30.3%–100.0%). On full Papalexi (1,761 genes, seeds 42/43/44), calls are 89, 139, and 176; on DREAM5 Net 1 (seeds 42/43/44), 17,475, 13,798, and 14,202 (range 3,677).
 - **Significant edge set changes with cell (row) order:** Column shuffles are exact (0 of 10,450 flips, max `|dW|` = 0.0), and row shuffles keep `W` within 2.03e-7 on Papalexi counts, but row shuffles flip **17, 15, and 9 of 10,450** FDR calls across 3 seeds (Jaccard overlap **0.5278, 0.5833, and 0.7097** — a 29.0%–47.2% overlap drop).
 - **Depth-preserving null leaks at full scale:** On 6,000-cell subsets, depth-preserving Poisson(`L_i * p_g`) nulls give **0, 0, 0** false edges (across Norman 50 perturbed TFs, Papalexi, Jackson yeast, and BMMC). At full scale with hyper-abundant genes included as TFs, it leaks **67, 27, and 0 of 65,940** false edges on full 11,855-cell Norman (top 60 expressed genes) and **45 of 124,950** false edges on 20,000-cell BMMC (2,500 genes, streaming + matrix-free path; 39.8% rank-1 singular-value share in `W`). A wide sparse random count matrix (1,000 × 36,601 × 100 TFs, density 0.05) yields 24 of 3,660,000 false calls.
-- **Tiny control-batch false fusion & `batch_key` `None` error:** While 50-cell Norman null guides give 0 of 10 false fusion in each direction, a tiny 3-cell control batch (`n_b = 3, n_p = 2`) produces **4 of 20 (20%)** false fusion on Gaussian data and **3 of 20 (15%)** on Poisson data (tiny-DOF strata `N - D = 1` inflate max `|W|` to 13.88). Passing an object `batch_key` containing `None` raises an unhandled `TypeError`.
+- **Fixed in v2.1.3 (formerly known in 2.1.2):** Passing `None` in an object `batch_key` no longer raises `TypeError`; tiny-DOF strata (`N - D <= 2`) stay bounded across 10 seeds (10-seed max `|W|` = 0.048 at `N - D = 1`, 0.235 unmasked / 0.303 masked at `N - D = 2`; `W_pert` <= 0.26 unmasked, <= 2.49 masked via exact `N - n_batches` and FWL residual DOF); empirical-Bayes batch variance moderation with Welch–Satterthwaite critical values cuts tiny 3-cell control-batch false fusion (0/20 Gaussian, 1/20 Poisson; slight unequal-variance batch attenuation 0.619 -> 0.612); zero-column `(N, 0)` matrices return an empty zero-edge result with a warning.
 - **FDR inflation and inverted direction on bulk microarray / DREAM:** On DREAM5 Net 1 (complete in-silico ground truth, 4,012 positives of 278,392), v2.1.2 calls 17,475 edges at `q <= 0.05`, of which 15,901 are outside the gold standard (**FDP 0.910**, PPV 0.090). On the 5 DREAM4 networks, edge direction accuracy is worse than chance (**0.285 to 0.386, mean 0.329**).
 
 ## Highlights
@@ -31,13 +31,17 @@ Unlike correlational tree regressions (GRNBoost2, GENIE3) or cluster-wise linear
 ## How it works
 
 1. **Count-aware input.** A smooth detector blends exposure normalization for raw counts with a Gaussian copula for continuous inputs, so raw counts, `log1p`, fractional counts and backed `h5ad` all work.
-2. **Confounder removal.** One Gavish–Donoho spectral threshold strips shared latent factors at any gene count. `batch_key` / `donor_key` remove measured donor effects (note: do not pass `None` inside an object `batch_key`, and avoid tiny 3-cell control batches; see Known issues).
+2. **Confounder removal.** One Gavish–Donoho spectral threshold strips shared latent factors at any gene count. `batch_key` / `donor_key` remove measured donor effects using exact `N - n_batches` residual degrees of freedom.
 3. **Leave-self-out ridge.** Closed-form TF → target regression, with an optional hard `prior_mask` enforced inside the regression.
 4. **Direction.** A contractive cyclic flow, plus optional `pseudotime` velocity, orients edges (strong on single-cell Perturb-seq screens; worse than chance on DREAM4 bulk microarray networks — see Known issues).
 5. **FDR control.** Split-half Mirror e-BH statistics, optionally reweighted by a soft `prior`.
 6. **Perturbation.** Exact steady-state knockdowns and activations, pairwise epistasis, and optional fusion of real CRISPR data via `perturbation_key`.
 
-## What's new in v2.1.2
+## What's new in v2.1.3
+
+- **Contained bug-fix patch:** safely handles `None` in object `batch_key`/`split_key`/`groupby`, uses empirical-Bayes batch variance moderation with exact Welch–Satterthwaite critical values inside perturbation fusion (0/20 Gaussian and 1/20 Poisson false fusions at 3 control cells, keeping small-guide ordinary-batch power intact), enforces exact `N - n_batches` and FWL residual degrees of freedom for tiny-DOF strata (10-seed max `|W|` = 0.048 at `N - D = 1`, 0.235 unmasked / 0.303 masked at `N - D = 2`), and returns a clean empty zero-edge result with a warning on `(N, 0)` matrices. Observational weights and FDR calls are bit-identical to v2.1.2 wherever those paths do not fire. Details in [CHANGELOG.md](CHANGELOG.md).
+
+### Earlier in v2.1.2
 
 - **Perturbation-fusion calibration:** replacing the 5-cell guide cutoff with a 2-cell minimum and control-variance-floored Bessel standard errors cuts false fusion on real Norman control-cell null guides from 50.2% / 34.9% / 14.8% (at 5 / 10 / 50 cells) to 0.10% / 0.00% / 0.00% and lifts held-out 50-cell Norman shift prediction (r = 0.249 vs 0.135). Details in [CHANGELOG.md](CHANGELOG.md).
 
@@ -95,7 +99,7 @@ On CPU-only servers, set `OMP_NUM_THREADS` explicitly (for example 4 to 16) to a
 
 ## Benchmarks
 
-### Independent 13-Dataset Open Benchmark (v2.1.2, Audited)
+### Independent 13-Dataset Open Benchmark (v2.1.2, Audited; verified identical in v2.1.3)
 
 On 13 untouched primary open datasets (8 DREAM4/DREAM5 continuous/microarray networks + 5 real single-cell and Perturb-seq screens; `nomos-grn==2.1.2` from PyPI, H100 CUDA, open-source incumbents only; `rel_tol = 2%`, `abs_tol = 0.01`). Across all 17 runs (incl. 3 quarantined stubs and 1 dev-sanity check), `nomos` had **0 timeouts** (max 80.7 s on Replogle K562 essential; 26.3 s on 69,249-cell NeurIPS BMMC), while CPU incumbents recorded **14 timeouts** (`GENIE3`: 7 at 600 s, `PORTIA`: 5 at 300 s, `GRNBoost2`: 2 at 1,200 s). Large-dataset rankings are therefore strictly *among incumbents that finished*:
 
@@ -121,7 +125,7 @@ Networks are inferred from unperturbed control cells only, then scored against m
 |---|---:|---:|---:|---:|
 | Norman 2019, K562 CRISPRa (11,835 controls, 62 regulators) | **10.80 / 6.97** | CellOracleRidge 9.39 / 5.87 | 3.36 / 1.95 | 2.63 / 1.32 |
 | Adamson 2016, K562 CRISPRi (7,293 controls, 58 regulators) | **8.21 / 5.70** | Pearson 7.48 / 4.45 | 2.49 / 1.78 | 1.57 / 1.13 |
-| Replogle 2022, RPE1 CRISPRi, held out (11,485 controls, 43 regulators) | **3.52 / 2.60** | CellOracleRidge 3.25 / 2.32 | 1.83 / 1.54 | 1.29 / 0.97 |
+| Replogle 2022, RPE1 CRISPRi, held out (11,485 controls, 43 regulators) | **3.51 / 2.60** | CellOracleRidge 3.25 / 2.32 | 1.83 / 1.54 | 1.29 / 0.97 |
 
 ### In-silico perturbation (Norman 2019)
 
@@ -136,7 +140,7 @@ Networks are inferred from unperturbed control cells only, then scored against m
 
 | Method | Stress (4) | BEELINE Syn (5) | BEELINE Cur (6) | BEELINE Real (4) | Perturb-seq dev (2) | Traj. DirAcc (15) | Held-out dyn-BFC | Held-out Replogle |
 |---|---|---|---|---|---|---|---|---|
-| **nomos (obs-only)** | **4.55 / 4.83** | 3.16 / 3.18 | 1.52 / 1.70 | 1.14 / 1.04 | **9.51 / 6.33** | 0.430 | 2.40 / 2.52 | **3.52 / 2.60** |
+| **nomos (obs-only)** | **4.54 / 4.83** | 3.16 / 3.18 | 1.52 / 1.70 | 1.14 / 1.04 | **9.50 / 6.33** | 0.430 | 2.40 / 2.52 | **3.51 / 2.60** |
 | **nomos (+pt)** | — | **3.59 / 3.92** | 1.54 / 1.59 | 1.02 / 1.00 | — | **0.601** | **3.60 / 3.07** | — |
 | CellOracleRidge | 3.81 / 4.31 | 3.45 / 3.40 | 1.48 / 1.69 | 1.05 / 1.02 | 7.72 / 4.94 | 0.508 | 2.40 / 2.26 | 3.25 / 2.32 |
 | Lasso | 3.80 / 4.33 | 3.33 / 3.50 | 1.56 / 1.76 | 1.05 / 1.01 | 6.02 / 2.89 | 0.524 | 2.40 / 2.14 | 2.62 / 1.76 |
@@ -209,7 +213,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026nomos,
   author  = {Tarashansky, Alexander},
   title   = {nomos: Causal Gene Regulatory Network Inference and In-Silico Perturbation for Single-Cell Transcriptomics},
-  version = {2.1.2},
+  version = {2.1.3},
   year    = {2026},
   url     = {https://github.com/openevidence/nomos}
 }

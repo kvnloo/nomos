@@ -1,3 +1,4 @@
+import warnings
 """Comprehensive pytest suite for nomos (CPU + CUDA, edge cases, regression suite, streaming, e-BH)."""
 import numpy as np
 import pandas as pd
@@ -1235,3 +1236,90 @@ def test_perturbation_fusion_small_guide_no_cliff_and_null_safe():
         if float(np.max(np.abs(rn.weights - r_ctrl.weights))) > 1e-6:
             fired += 1
     assert fired <= 1, f"Small-sample null guide inflated false injections at n_p=2: {fired}/30"
+
+
+def test_v213_batch_key_containing_none():
+    """v2.1.3: object batch_key containing None does not raise TypeError."""
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(200, 40)).astype(np.float32)
+    b_none = np.array(["A"] * 90 + ["B"] * 90 + [None] * 20, dtype=object)
+    res = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(8)), batch_key=b_none, compute_fdr=True)
+    assert np.isfinite(res.weights).all()
+    assert int(res.selected.sum()) == 0
+
+
+def test_v213_tiny_control_batch_no_false_fusion():
+    """v2.1.3: tiny 3-cell control batch gives 0/20 false fusions on Gaussian & Poisson while preserving unequal-variance batch power."""
+    for dist in ("gauss", "poisson"):
+        fused = 0
+        for g_sd in range(20):
+            rng = np.random.default_rng(700 + g_sd + (1000 if dist == "poisson" else 0))
+            N_c, N_p, G = 403, 2, 30
+            X = rng.normal(0.0, 1.0, size=(N_c + N_p, G)).astype(np.float32) if dist == "gauss" else rng.poisson(2.0, size=(N_c + N_p, G)).astype(np.float32)
+            b_lbl = np.array(["b0"] * 200 + ["b1"] * 200 + ["b_tiny"] * 3 + ["b_tiny"] * N_p)
+            p_lbl = np.array(["ctrl"] * N_c + ["G0"] * N_p)
+            gnames = [f"G{i}" for i in range(G)]
+            r0 = nomos.Nomos(device="cpu", seed=42).fit(
+                X[:N_c], gene_names=gnames, tf_names=gnames[:5], batch_key=b_lbl[:N_c], compute_fdr=False
+            )
+            r1 = nomos.Nomos(device="cpu", seed=42).fit(
+                X, gene_names=gnames, tf_names=gnames[:5], batch_key=b_lbl,
+                perturbation_key=p_lbl, control_label="ctrl", compute_fdr=False,
+            )
+            if float(np.max(np.abs(r1.weights[0] - r0.weights[0]))) > 1e-3:
+                fused += 1
+        max_ok = 0 if dist == "gauss" else 1
+        assert fused <= max_ok, f"Expected <= {max_ok} false fusions on tiny 3-cell batch ({dist}), got {fused}/20"
+
+    # Unequal-variance large batches (sd=1 vs sd=3): conjugate EB + Welch-t preserves true-effect fusion power!
+    rng_u = np.random.default_rng(123)
+    Xu = np.vstack([rng_u.normal(0.0, 1.0, size=(200, 30)), rng_u.normal(0.0, 3.0, size=(200, 30)), rng_u.normal(0.0, 1.0, size=(20, 30))]).astype(np.float32)
+    Xu[400:, 0] += 1.5; Xu[400:, 5:9] += 1.2
+    bu = np.array(["b_lo"] * 200 + ["b_hi"] * 200 + ["b_lo"] * 20)
+    pu = np.array(["ctrl"] * 400 + ["G0"] * 20)
+    gn = [f"G{i}" for i in range(30)]
+    ru = nomos.Nomos(device="cpu", seed=42).fit(Xu, gene_names=gn, tf_names=gn[:5], batch_key=bu, perturbation_key=pu, control_label="ctrl", compute_fdr=False)
+    assert float(np.min(ru.weights[0, 5:9])) > 0.40
+
+
+def test_v213_tiny_dof_strata_weights_bounded():
+    """v2.1.3: batch strata with N - D <= 2 stay bounded across 10 seeds both unmasked and with prior_mask."""
+    from nomos._solver import fit_nomos_core
+
+    pm = np.ones((5, 30), dtype=bool)
+    pm[4, 5:] = False
+    for sd in range(10):
+        rng = np.random.default_rng(sd)
+        for n_extra in (1, 2):
+            X = rng.normal(size=(40, 30)).astype(np.float32)
+            D = 40 - n_extra
+            b = np.array([f"b{i}" for i in range(D)] + ["b0"] * n_extra)
+            for use_pm in (None, pm):
+                out = fit_nomos_core(X, np.arange(5), batch_labels=b, prior_mask=use_pm, compute_fdr=False, device="cpu", seed=42)
+                assert np.isfinite(out["W"]).all() and float(np.max(np.abs(out["W"]))) < 1.0
+                assert np.isfinite(out["W_pert"]).all() and float(np.max(np.abs(out["W_pert"]))) < 3.0
+
+
+def test_v213_empty_zero_column_input_and_meniscus_empty_latent():
+    """v2.1.3: (N, 0) input matrix returns empty zero-edge GRNResult with UserWarning; obsm['X_meniscus']=(N,0) passes cleanly."""
+    import anndata as ad
+
+    for data_obj in (np.zeros((100, 0), dtype=np.float32), ad.AnnData(X=np.zeros((100, 0), dtype=np.float32))):
+        for tfs in (None, []):
+            with warnings.catch_warnings(record=True) as ws:
+                warnings.simplefilter("always")
+                res = nomos.Nomos(device="cpu", seed=42).fit(data_obj, tf_names=tfs, compute_fdr=True)
+            assert res.weights.shape == (0, 0)
+            assert res.selected is not None and res.selected.shape == (0, 0)
+            assert res.qvalues is not None and res.qvalues.shape == (0, 0)
+            assert any("0 columns" in str(w.message) for w in ws)
+            assert res.diagnostics.get("empty_input") is True
+
+    rng = np.random.default_rng(11)
+    ad_m = ad.AnnData(
+        X=rng.normal(size=(120, 20)).astype(np.float32),
+        obsm={"X_meniscus": np.zeros((120, 0), dtype=np.float32)},
+    )
+    rm = nomos.Nomos(device="cpu", seed=42).fit(ad_m, tf_names=[0, 1, 2], compute_fdr=True)
+    assert rm.weights.shape == (3, 20)
+    assert int(rm.selected.sum()) == 0

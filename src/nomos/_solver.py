@@ -35,6 +35,44 @@ from ._canonical import (
 )
 
 
+def _eb_batch_prior_dof(var_b: np.ndarray, var_pool: np.ndarray, c_dof: float) -> float:
+    """Method-of-moments prior DOF d0 via trigamma inversion on uncentered log(var_b / var_pool) against pooled within-batch variance."""
+    from scipy.special import polygamma
+
+    ok = (var_b > 1e-5) & (var_pool > 1e-5)
+    if int(ok.sum()) < 4:
+        return 0.0
+    z = np.log(var_b[ok] / var_pool[ok])
+    e_var = float(np.mean(z ** 2)) - float(polygamma(1, 0.5 * c_dof))
+    if e_var <= 1e-8:
+        return 1e6
+    x = max(0.5 * (1.0 + math.sqrt(1.0 + 2.0 * e_var)) / e_var, 1e-3)
+    for _ in range(12):
+        f = float(polygamma(1, x)) - e_var
+        if abs(f) <= 1e-10 * max(e_var, 1.0):
+            break
+        fp = float(polygamma(2, x))
+        if fp >= 0.0:
+            break
+        x_new = x - f / fp
+        x = x_new if x_new > 1e-6 else 0.5 * x
+    return float(min(max(2.0 * x, 0.0), 1e6))
+
+
+def _sanitize_group_labels(labels: np.ndarray) -> np.ndarray:
+    """Safely normalize group/batch labels so object arrays containing None or NaN never raise TypeError in np.unique."""
+    arr = np.asarray(labels).reshape(-1)
+    if arr.dtype == object:
+        out = np.empty(arr.shape[0], dtype=object)
+        for i, v in enumerate(arr):
+            if v is None or (isinstance(v, (float, np.floating)) and math.isnan(float(v))):
+                out[i] = "__nomos_missing__"
+            else:
+                out[i] = str(v)
+        return out
+    return arr
+
+
 def _balanced_group_split(group_labels: np.ndarray) -> np.ndarray:
     """
     Partition discrete groups into two cell-count-balanced halves via deterministic
@@ -88,8 +126,8 @@ def gcv_ridge_from_suffstats(
         shrink2 = (a / (s2 + a)) ** 2
         rss = perp_norm2 + (shrink2[:, None] * UtY2).sum(dim=0)
         df_eff = (s2 / (s2 + a)).sum()
-        gap = torch.clamp(1.0 - df_eff / max(n_eff, 2.0), min=1e-3)
-        gcv_mat[ki] = rss / (gap ** 2)
+        raw_gap = 1.0 - df_eff / max(n_eff, 1.0)
+        gcv_mat[ki] = rss / (torch.clamp(raw_gap, min=1e-3) ** 2) if float(raw_gap.item()) > 1e-6 else torch.full_like(rss, 1e30 - float(ki) * 1e20)
     best_ki = torch.argmin(gcv_mat, dim=0)
     # Smooth C^1 3-point parabolic refinement in log(alpha) around discrete grid minimum (zero bin-jump!)
     log_a = torch.log(alphas)
@@ -99,13 +137,13 @@ def gcv_ridge_from_suffstats(
     ar_g = torch.arange(G, device=dev)
     g0 = gcv_mat[k_lo, ar_g]; g1 = gcv_mat[best_ki, ar_g]; g2 = gcv_mat[k_hi, ar_g]
     denom_p = g0 - 2.0 * g1 + g2
-    interior = (best_ki > 0) & (best_ki < n_grid - 1) & (denom_p > 1e-12)
+    interior = (best_ki > 0) & (best_ki < n_grid - 1) & (denom_p > 1e-12) & (g0 < 1e29) & (g1 < 1e29) & (g2 < 1e29)
     delta_k = torch.where(interior, torch.clamp(0.5 * (g0 - g2) / torch.clamp(denom_p, min=1e-12), -0.5, 0.5), torch.zeros_like(g1))
     best_alpha = torch.exp(log_a[best_ki] + delta_k * step_la)
     sh2_b = (best_alpha[None, :] / (s2[:, None] + best_alpha[None, :])) ** 2
     best_rss = torch.clamp(perp_norm2 + (sh2_b * UtY2).sum(dim=0), min=0.0)
     df_b = (s2[:, None] / (s2[:, None] + best_alpha[None, :])).sum(dim=0)
-    best_gcv = best_rss / (torch.clamp(1.0 - df_b / max(n_eff, 2.0), min=1e-3) ** 2)
+    best_gcv = best_rss / (torch.clamp(1.0 - df_b / max(n_eff, 1.0), min=1e-3) ** 2)
 
     W = V @ (VtXtY / (s2[:, None] + best_alpha[None, :] + 1e-12))
 
@@ -146,14 +184,14 @@ def gcv_ridge_from_suffstats(
                         w_n2 = (c_loo ** 2).sum(dim=0)
                         rss_loo = torch.clamp(y2_m - bt_w - a * w_n2, min=0.0)
                         df_loo = float(T - 1) - a * (tr_P - Q_jj / P_jj)
-                        gap = torch.clamp(1.0 - df_loo / max(n_eff, 2.0), min=1e-3)
-                        gcv_m[ki] = rss_loo / (gap ** 2)
+                        raw_gap = 1.0 - df_loo / max(n_eff, 1.0)
+                        gcv_m[ki] = torch.where(raw_gap > 1e-6, rss_loo / (torch.clamp(raw_gap, min=1e-3) ** 2), torch.full_like(rss_loo, 1e30 - float(ki) * 1e20))
                     bk = torch.argmin(gcv_m, dim=0)
                     ar_m = torch.arange(Bm, device=dev)
                     kl = torch.clamp(bk - 1, min=0); kh = torch.clamp(bk + 1, max=n_grid - 1)
                     gl0 = gcv_m[kl, ar_m]; gl1 = gcv_m[bk, ar_m]; gl2 = gcv_m[kh, ar_m]
                     dp = gl0 - 2.0 * gl1 + gl2
-                    intr = (bk > 0) & (bk < n_grid - 1) & (dp > 1e-12)
+                    intr = (bk > 0) & (bk < n_grid - 1) & (dp > 1e-12) & (gl0 < 1e29) & (gl1 < 1e29) & (gl2 < 1e29)
                     dk = torch.where(intr, torch.clamp(0.5 * (gl0 - gl2) / torch.clamp(dp, min=1e-12), -0.5, 0.5), torch.zeros_like(gl1))
                     b_a = torch.exp(log_a[bk] + dk * step_la)
                     inv_best = 1.0 / (s2[:, None] + b_a[None, :] + 1e-12)
@@ -167,7 +205,7 @@ def gcv_ridge_from_suffstats(
                     w_n2 = (c_loo ** 2).sum(dim=0)
                     b_rss = torch.clamp(y2_m - bt_w - b_a * w_n2, min=0.0)
                     df_l = float(T - 1) - b_a * (tr_P - Q_jj / P_jj)
-                    b_gcv = b_rss / (torch.clamp(1.0 - df_l / max(n_eff, 2.0), min=1e-3) ** 2)
+                    b_gcv = b_rss / (torch.clamp(1.0 - df_l / max(n_eff, 1.0), min=1e-3) ** 2)
                     W_m = V @ c_loo
                     W_m[pm, torch.arange(Bm, device=dev)] = 0.0
                     W[:, gm] = W_m
@@ -1287,14 +1325,18 @@ def fit_nomos_core(
     T = len(tf_idx)
     if pseudotime is not None and len(pseudotime) != N_all:
         raise ValueError(f"pseudotime length ({len(pseudotime)}) does not match number of cells ({N_all}).")
-    if split_labels is not None and len(split_labels) != N_all:
-        raise ValueError(f"split_key length ({len(split_labels)}) does not match number of cells ({N_all}).")
+    if split_labels is not None:
+        split_labels = _sanitize_group_labels(split_labels)
+        if len(split_labels) != N_all:
+            raise ValueError(f"split_key length ({len(split_labels)}) does not match number of cells ({N_all}).")
     if batch_labels is not None:
-        batch_labels = np.asarray(batch_labels).reshape(-1)
+        batch_labels = _sanitize_group_labels(batch_labels)
         if len(batch_labels) != N_all:
             raise ValueError(f"batch_key/donor_key length ({len(batch_labels)}) does not match number of cells ({N_all}).")
-    if group_labels is not None and len(group_labels) != N_all:
-        raise ValueError(f"groupby length ({len(group_labels)}) does not match number of cells ({N_all}).")
+    if group_labels is not None:
+        group_labels = _sanitize_group_labels(group_labels)
+        if len(group_labels) != N_all:
+            raise ValueError(f"groupby length ({len(group_labels)}) does not match number of cells ({N_all}).")
     if perturbation_labels is not None and len(perturbation_labels) != N_all:
         raise ValueError(f"perturbation_key length ({len(perturbation_labels)}) does not match number of cells ({N_all}).")
 
@@ -1544,9 +1586,14 @@ def fit_nomos_core(
     mu_b_pin_f = mu_b_pin.float() if n_batches > 0 else None
     mu_b_pout_f = mu_b_pout.float() if n_batches > 0 else None
     var_batch_np = None
+    var_pool_can_np = None
     if sum_batch_sq is not None and mu_batch_d is not None and b_cnt_t is not None:
-        var_batch_np = np.maximum((sum_batch_sq / b_cnt_t[:, None] - mu_batch_d ** 2).detach().cpu().numpy(), 1e-6)
-        del sum_batch_sq
+        ss_batch_d = torch.clamp(sum_batch_sq - b_cnt_t[:, None] * (mu_batch_d ** 2), min=0.0)
+        dof_batch_d = torch.clamp(b_cnt_t[:, None] - 1.0, min=1.0)
+        var_batch_np = np.maximum((ss_batch_d / dof_batch_d).detach().cpu().numpy(), 1e-6)
+        tot_dof_b = max(float(torch.clamp(b_cnt_t - 1.0, min=0.0).sum().item()), 1.0)
+        var_pool_can_np = np.maximum((ss_batch_d.sum(dim=0) / tot_dof_b).detach().cpu().numpy(), 1e-6)
+        del sum_batch_sq, ss_batch_d, dof_batch_d
     del XtX_pr, XtY_pr, Y2_pout, conv_xy
     XtX_pr_cpu = XtX_pr_c.cpu(); XtY_pr_cpu = XtY_pr_c.cpu(); Y2_pout_cpu = Y2_pout_c.cpu(); cov_pc_cpu = cov_pc.cpu()
     del XtX_pr_c, XtY_pr_c, Y2_pout_c, cov_pc
@@ -1586,8 +1633,9 @@ def fit_nomos_core(
         if is_h1_all is None:
             del G_raw
 
+        n_eff_global = max(N - n_batches, 1)
         G_gls_tt, G_gls_tg, diag_gls, V_k, S_k, shrink_lava, UtZ_scaled, K_star = _lava_from_gram(
-            G_full, N, non_tf_idx, tf_idx=tf_idx
+            G_full, n_eff_global, non_tf_idx, tf_idx=tf_idx
         )
         sd_all_g = torch.sqrt(torch.clamp(torch.diagonal(G_full).double() / float(N), min=0.0))
         inv_all_f = torch.where(sd_all_g > 1e-6, 1.0 / torch.clamp(sd_all_g, min=1e-6), torch.zeros_like(sd_all_g)).float()
@@ -1932,7 +1980,7 @@ def fit_nomos_core(
                 ev_l, U_l = torch.linalg.eigh(B_lava)
                 ev_l = torch.clamp(ev_l.flip(0), min=0.0)
                 U_l = U_l.flip(1)
-                k_lava_raw, tau_lava = gavish_donoho_rank_from_trace(ev_l.detach().cpu().numpy(), N, Gn, trace_nn)
+                k_lava_raw, tau_lava = gavish_donoho_rank_from_trace(ev_l.detach().cpu().numpy(), max(N - n_batches, 1), Gn, trace_nn)
                 max_k_seen = max(max_k_seen, k_lava_raw)
 
             ev_fw = U_fw = None
@@ -2045,7 +2093,8 @@ def fit_nomos_core(
     XtX_g = (G_gls_tt64 * (inv_sd_gls[:, None] * inv_sd_gls[None, :])).float()
     XtY_g = (G_gls_tg.double() * inv_sd_gls[:, None]).float()
     Y2_g = diag_gls.float()
-    W_glob, r2_glob, pi_glob = sbl_ard_from_suffstats(XtX_g, XtY_g, Y2_g, float(N), tf_idx, prior_mask=prior_mask)
+    n_eff_global = max(N - n_batches, 1)
+    W_glob, r2_glob, pi_glob = sbl_ard_from_suffstats(XtX_g, XtY_g, Y2_g, float(n_eff_global), tf_idx, prior_mask=prior_mask)
     del G_gls_tt, G_gls_tg, G_gls_tt64, XtX_g, XtY_g
 
     # ------------------------------------------------------------------
@@ -2543,6 +2592,7 @@ def fit_nomos_core(
     cov_pc = cov_pc_cpu.to(dev).double()
     invW_pr = None
     WtZp_d = WtZo_d = None
+    r_w_pr = 0
     if WtW_cpu is not None and WtZp_cpu is not None and WtZo_cpu is not None:
         WtW_d = 0.5 * (WtW_cpu.to(dev) + WtW_cpu.to(dev).T)
         WtZp_d = WtZp_cpu.to(dev)
@@ -2550,6 +2600,7 @@ def fit_nomos_core(
         ev_w, V_w = torch.linalg.eigh(WtW_d)
         pos_w = ev_w > (1e-10 * torch.clamp(ev_w.max(), min=1e-8))
         if pos_w.any():
+            r_w_pr = int(pos_w.sum().item())
             inv_ev_w = torch.where(pos_w, 1.0 / torch.clamp(ev_w, min=1e-10), torch.zeros_like(ev_w))
             invW_pr = (V_w * inv_ev_w[None, :]) @ V_w.T
             A_zp = invW_pr @ WtZp_d
@@ -2559,12 +2610,16 @@ def fit_nomos_core(
             Y2_pout_c = torch.clamp(Y2_pout_c - (WtZo_d * A_zo).sum(dim=0), min=0.0)
             cov_pc = cov_pc - (WtZp_d * A_zo[:, tf_t]).sum(dim=0) / float(N)
 
-    W_p2c, _, _ = gcv_ridge_from_suffstats(XtX_pr_c.float(), XtY_pr_c.float(), Y2_pout_c.float(), float(N), tf_indices=tf_idx)
-    if prior_mask is not None:
-        W_p2c, _, _ = _gcv_ridge_masked_columns(
-            XtX_pr_c, XtY_pr_c, Y2_pout_c, float(N), tf_idx, prior_mask, W_p2c,
-            torch.zeros(G, device=dev), torch.zeros(G, device=dev),
-        )
+    n_eff_pert = n_eff_global - r_w_pr
+    if n_eff_pert <= 0:
+        W_p2c = torch.zeros((T, G), dtype=torch.float32, device=dev)
+    else:
+        W_p2c, _, _ = gcv_ridge_from_suffstats(XtX_pr_c.float(), XtY_pr_c.float(), Y2_pout_c.float(), float(n_eff_pert), tf_indices=tf_idx)
+        if prior_mask is not None:
+            W_p2c, _, _ = _gcv_ridge_masked_columns(
+                XtX_pr_c, XtY_pr_c, Y2_pout_c, float(n_eff_pert), tf_idx, prior_mask, W_p2c,
+                torch.zeros(G, device=dev), torch.zeros(G, device=dev),
+            )
     var_pin = torch.clamp(torch.diagonal(XtX_pr_c) / float(N), min=1e-8)
     conv_pc = torch.clamp((cov_pc / var_pin).float(), min=0.0)
     del XtX_pr_c, XtY_pr_c, Y2_pout_c
@@ -2604,13 +2659,39 @@ def fit_nomos_core(
         ctrl_mu_po /= float(N)
         if n_batches > 0 and mu_b_po is not None and sq_b_po is not None and batch_counts is not None:
             mu_b_po /= batch_counts[:, None]
-            var_b_po = np.maximum(sq_b_po / batch_counts[:, None] - mu_b_po ** 2, 1e-6)
+            ss_b_po = np.maximum(sq_b_po - batch_counts[:, None] * (mu_b_po ** 2), 0.0)
+            dof_b_po = np.maximum(batch_counts[:, None] - 1.0, 1.0)
+            var_b_po = np.maximum(ss_b_po / dof_b_po, 1e-6)
+            tot_dof_po = max(float(np.maximum(batch_counts - 1.0, 0.0).sum()), 1.0)
+            var_pool_po = np.maximum(ss_b_po.sum(axis=0) / tot_dof_po, 1e-6)
             ctrl_var_po = np.maximum((ctrl_sq_po - (batch_counts[:, None] * (mu_b_po ** 2)).sum(axis=0)) / float(N), 1e-6)
         else:
             var_b_po = None
+            var_pool_po = None
             ctrl_var_po = np.maximum(ctrl_sq_po / float(N) - ctrl_mu_po ** 2, 1e-6)
         ctrl_sd_po = np.sqrt(ctrl_var_po)
         mu_b_can_np = mu_batch_d.detach().cpu().numpy() if mu_batch_d is not None else None
+
+        from scipy.stats import t as _student_t
+
+        vc_can_all = c_dof_can_all = vc_po_all = c_dof_po_all = None
+        if n_batches > 0 and batch_counts is not None and var_batch_np is not None and var_b_po is not None:
+            c_dof_all = np.maximum(batch_counts[:, None] - 1.0, 1.0)
+            tot_c_dof = max(float(np.maximum(batch_counts - 1.0, 0.0).sum()), 1.0)
+            if var_pool_can_np is not None:
+                d0_c_all = np.array([[_eb_batch_prior_dof(var_batch_np[bi_v], var_pool_can_np, float(c_dof_all[bi_v, 0]))] for bi_v in range(n_batches)], dtype=np.float64)
+                w_eb_c_all = d0_c_all / (c_dof_all + d0_c_all)
+                vc_can_all = (1.0 - w_eb_c_all) * var_batch_np + w_eb_c_all * var_pool_can_np[None, :]
+                c_dof_can_all = c_dof_all + np.minimum(d0_c_all, tot_c_dof)
+            else:
+                vc_can_all = var_batch_np; c_dof_can_all = c_dof_all
+            if var_pool_po is not None:
+                d0_p_all = np.array([[_eb_batch_prior_dof(var_b_po[bi_v], var_pool_po, float(c_dof_all[bi_v, 0]))] for bi_v in range(n_batches)], dtype=np.float64)
+                w_eb_p_all = d0_p_all / (c_dof_all + d0_p_all)
+                vc_po_all = (1.0 - w_eb_p_all) * var_b_po + w_eb_p_all * var_pool_po[None, :]
+                c_dof_po_all = c_dof_all + np.minimum(d0_p_all, tot_c_dof)
+            else:
+                vc_po_all = var_b_po; c_dof_po_all = c_dof_all
 
         Xw_can_rows, Yw_can_rows = [], []
         Xw_po_rows, Yw_po_rows = [], []
@@ -2665,14 +2746,28 @@ def fit_nomos_core(
                 mu_pc = p_b_sc[valid_b] / p_b_cnt[valid_b, None]
                 b_dof = np.maximum(p_b_cnt[valid_b, None] - 1.0, 1.0)
                 vr_pc_u = np.maximum(p_b_qc[valid_b] - p_b_cnt[valid_b, None] * (mu_pc ** 2), 0.0) / b_dof
-                vr_pc = np.maximum(vr_pc_u, var_batch_np[valid_b])
+                vc_can = vc_can_all[valid_b]
+                c_dof_c = c_dof_can_all[valid_b]
+                vr_pc = np.maximum(vr_pc_u, vc_can)
                 diff_can = ((w_b[:, None] * (mu_pc - mu_b_can_np[valid_b])).sum(axis=0) / ws_b) / ctrl_sd_can
-                se_can = np.sqrt(np.maximum(((w_b[:, None] ** 2) * (vr_pc / p_b_cnt[valid_b, None] + var_batch_np[valid_b] / batch_counts[valid_b, None])).sum(axis=0) / (ws_b ** 2), 1e-12)) / ctrl_sd_can
+                t_pc = (w_b[:, None] ** 2) * (vr_pc / p_b_cnt[valid_b, None])
+                t_cc = (w_b[:, None] ** 2) * (vc_can / batch_counts[valid_b, None])
+                num_c = (t_pc + t_cc).sum(axis=0)
+                den_c = (((t_pc + t_cc) ** 2) / c_dof_c).sum(axis=0)
+                df_eff_can = np.maximum((num_c ** 2) / np.maximum(den_c, 1e-24), 1.0)
+                se_can = np.sqrt(np.maximum(num_c / (ws_b ** 2), 1e-12)) / ctrl_sd_can
                 mu_pp = p_b_sp[valid_b] / p_b_cnt[valid_b, None]
                 vr_pp_u = np.maximum(p_b_qp[valid_b] - p_b_cnt[valid_b, None] * (mu_pp ** 2), 0.0) / b_dof
-                vr_pp = np.maximum(vr_pp_u, var_b_po[valid_b])
+                vc_po = vc_po_all[valid_b]
+                c_dof_p = c_dof_po_all[valid_b]
+                vr_pp = np.maximum(vr_pp_u, vc_po)
                 diff_po = ((w_b[:, None] * (mu_pp - mu_b_po[valid_b])).sum(axis=0) / ws_b) / ctrl_sd_po
-                se_po = np.sqrt(np.maximum(((w_b[:, None] ** 2) * (vr_pp / p_b_cnt[valid_b, None] + var_b_po[valid_b] / batch_counts[valid_b, None])).sum(axis=0) / (ws_b ** 2), 1e-12)) / ctrl_sd_po
+                t_pp = (w_b[:, None] ** 2) * (vr_pp / p_b_cnt[valid_b, None])
+                t_cp = (w_b[:, None] ** 2) * (vc_po / batch_counts[valid_b, None])
+                num_p = (t_pp + t_cp).sum(axis=0)
+                den_p = (((t_pp + t_cp) ** 2) / c_dof_p).sum(axis=0)
+                df_eff_po = np.maximum((num_p ** 2) / np.maximum(den_p, 1e-24), 1.0)
+                se_po = np.sqrt(np.maximum(num_p / (ws_b ** 2), 1e-12)) / ctrl_sd_po
             else:
                 sc_p = np.zeros(G, dtype=np.float64); qc_p = np.zeros(G, dtype=np.float64)
                 sp_p = np.zeros(G, dtype=np.float64); qp_p = np.zeros(G, dtype=np.float64)
@@ -2692,6 +2787,7 @@ def fit_nomos_core(
                 vr_pp = np.maximum(np.maximum(qp_p - float(n_p) * (mu_pp ** 2), 0.0) / float(n_p - 1), ctrl_var_po)
                 diff_po = (mu_pp - ctrl_mu_po) / ctrl_sd_po
                 se_po = np.sqrt(vr_pp / float(n_p) + ctrl_var_po / float(N)) / ctrl_sd_po
+                df_eff_can = None; df_eff_po = None
 
             # Smooth 3-SE on-target efficacy gate (checked on both canonical & non-copula log spaces)
             ae_can, ae_po = 1.0, 1.0
@@ -2700,8 +2796,10 @@ def fit_nomos_core(
                 tf_g = int(tf_idx[pos])
                 tc = float(diff_can[tf_g]) / max(float(se_can[tf_g]), 1e-6)
                 tp = float(diff_po[tf_g]) / max(float(se_po[tf_g]), 1e-6)
-                ae_can = min(ae_can, float(np.clip(1.0 - 9.0 / max(tc * tc, 1e-12), 0.0, 1.0)))
-                ae_po = min(ae_po, float(np.clip(1.0 - 9.0 / max(tp * tp, 1e-12), 0.0, 1.0)))
+                c2_c = float(_student_t.isf(0.0013498980316300933, float(df_eff_can[tf_g])) ** 2) if df_eff_can is not None else 9.0
+                c2_p = float(_student_t.isf(0.0013498980316300933, float(df_eff_po[tf_g])) ** 2) if df_eff_po is not None else 9.0
+                ae_can = min(ae_can, float(np.clip(1.0 - c2_c / max(tc * tc, 1e-12), 0.0, 1.0)))
+                ae_po = min(ae_po, float(np.clip(1.0 - c2_p / max(tp * tp, 1e-12), 0.0, 1.0)))
                 se_s_can.append(max(float(se_can[tf_g]), 1e-6))
                 se_s_po.append(max(float(se_po[tf_g]), 1e-6))
             if ae_can <= 0.0 and ae_po <= 0.0:

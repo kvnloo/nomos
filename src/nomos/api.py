@@ -5,6 +5,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Union
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import torch
@@ -234,6 +236,23 @@ class Nomos:
         """Fit nomos on a cell-by-gene matrix (AnnData, numpy ndarray, scipy sparse, or DataFrame)."""
         X, gnames = _extract_matrix_and_names(data, gene_names=gene_names, layer=layer)
         G = len(gnames)
+        if G == 0:
+            warnings.warn(
+                "Input matrix has 0 columns (N, 0); returning empty zero-edge GRNResult.",
+                UserWarning,
+                stacklevel=2,
+            )
+            Z0 = np.zeros((0, 0), dtype=np.float32)
+            return GRNResult(
+                weights=Z0,
+                tf_names=[],
+                gene_names=[],
+                qvalues=np.ones((0, 0), dtype=np.float64) if compute_fdr else None,
+                evalues=np.zeros((0, 0), dtype=np.float64) if compute_fdr else None,
+                selected=np.zeros((0, 0), dtype=bool) if compute_fdr else None,
+                state_weights={},
+                diagnostics={"empty_input": True, "K_conf": 0, "M_states": 0},
+            )
         gene_to_idx = {g: i for i, g in enumerate(gnames)}
 
         if tf_names is None:

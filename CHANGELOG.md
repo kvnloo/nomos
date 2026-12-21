@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.1.3 (2026-12-20)
+
+Bug-fix patch off v2.1.2 addressing four isolated input-handling and small-sample edge cases with bit-identical observational weights and FDR call sets wherever those paths do not fire (4 open kept-cliff rows remain in the constant audit list, unchanged from v2.1.2; zero new constants or cliffs added):
+
+- **Object `batch_key` containing `None`/`NaN`:** `_sanitize_group_labels` safely normalizes missing values in `batch_key`, `split_key`, and `groupby` object arrays instead of raising `TypeError`.
+- **Tiny control-batch false fusion:** Method-of-moments empirical-Bayes batch variance moderation (`_eb_batch_prior_dof`, uncentered log-variance ratio against pooled within-batch variance, zero hand-set prior-DOF constant) paired with exact Welch–Satterthwaite Student-t critical values (using the floored control degrees of freedom `c_dof_c`) cuts false fusion on tiny 3-cell control batches (`n_b = 3, n_p = 2`) from 2/20 to 0/20 (Gaussian) and from 2/20 to 1/20 (Poisson) while keeping small-guide ordinary-batch power intact (20/20 at 2 cells / 3 SD, 19/20 at 3 cells / 2 SD), limiting unequal-variance batch weight reduction to 0.619 -> 0.612, and matching Norman `perturbation_key + gemgroup` shift correlations to 4 decimals (0.791 / 0.799 / 0.241).
+- **Tiny-DOF batch strata (`N - D <= 2`):** Exact fixed-effects residual degrees of freedom `n_eff = max(N - n_batches, 1)` in Lava and global ridge, exact FWL residual DOF `n_eff_pert = n_eff_global - r_w` in unmasked and `prior_mask` perturbation ridge, and the exact Golub–Heath–Wahba GCV feasibility domain (`df_eff < n_eff`) with sentinel-safe parabolic refinement eliminate blow-ups across 10 fresh seeds (`N - D = 1`: 10-seed max `|W|` 6,034.9 -> 0.048, masked 41,270.9 -> 0.049, unmasked `|W_pert|` 55.0 -> 0.257, masked 54.9 -> 2.49; `N - D = 2`: unmasked max `|W|` 46.1 -> 0.235, masked max `|W|` 1.46 -> 0.303, unmasked `|W_pert|` 56.2 -> 0.041, masked 121.3 -> 0.062). On normal multi-batch datasets (`Norman` `gemgroup`, `BMMC` 13 batches), weights shift by at most 8.6 × 10⁻⁵ / 1.4 × 10⁻⁵ with 100% identical FDR call sets (`+0/-0`).
+- **Zero-column `(N, 0)` input:** Returns an empty `(0, 0)` zero-edge `GRNResult` with a `UserWarning` for both `tf_names=None` and `tf_names=[]`, and confirms clean passthrough of `AnnData` objects carrying empty `(N, 0)` `obsm` latents.
+- Added 4 permanent regression tests (`51/51` passing with `-W error::RuntimeWarning`), each verified to fail on v2.1.2.
+
 ## v2.1.2 (2026-12-19)
 
 - Replaced the 5-cell minimum perturbation cutoff in `perturbation_key` fusion with the 2-cell sample-variance minimum and Bessel-corrected perturbed variance floored by the control variance across all guide sizes.
