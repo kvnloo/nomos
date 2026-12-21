@@ -1346,7 +1346,6 @@ def fit_nomos_core(
     X_full_ref = X
     batch_labels_all = np.asarray(batch_labels) if batch_labels is not None else None
     pert_arr = None
-    ctrl_lbl = control_label
     if perturbation_labels is not None:
         raw_pert = np.asarray(perturbation_labels)
         raw_pert = raw_pert if raw_pert.ndim == 1 else raw_pert.reshape(-1)
@@ -1357,14 +1356,15 @@ def fit_nomos_core(
     if pert_arr is not None:
         if control_label is None:
             raise ValueError("control_label must be specified when perturbation_key is provided.")
+        if _is_missing_label(control_label):
+            raise ValueError("control_label must not be a missing value (NaN/pd.NA).")
         if pert_arr is not raw_pert:
-            is_num = isinstance(control_label, (int, float, np.number)) and not isinstance(control_label, (bool, np.bool_))
-            v_ctrl = raw_pert.dtype.type(control_label) if (np.issubdtype(raw_pert.dtype, np.floating) and is_num) else control_label
-            ctrl_lbl = "__nomos_missing__" if _is_missing_label(v_ctrl) else str(v_ctrl)
             n_unassigned = int((pert_arr == "__nomos_missing__").sum())
-            if n_unassigned > 0 and ctrl_lbl != "__nomos_missing__":
+            if n_unassigned > 0:
                 warnings.warn(f"Skipping {n_unassigned} cells with missing perturbation_key labels (None/NaN/pd.NA).", UserWarning, stacklevel=2)
-        ctrl_mask = (pert_arr == ctrl_lbl)
+            ctrl_mask = np.fromiter((not _is_missing_label(v) and bool(v == control_label) for v in raw_pert), dtype=bool, count=N_all)
+        else:
+            ctrl_mask = (raw_pert == control_label)
         n_ctrl = int(ctrl_mask.sum())
         if n_ctrl < 8:
             raise ValueError(f"Found only {n_ctrl} control cells matching control_label={control_label!r} (need >= 8).")
@@ -2713,7 +2713,7 @@ def fit_nomos_core(
         s_pos_rows: list[list[int]] = []
 
         for p_lbl in np.unique(pert_arr):
-            if p_lbl == ctrl_lbl or p_lbl == "__nomos_missing__":
+            if p_lbl == "__nomos_missing__":
                 continue
             p_str = str(p_lbl)
             if p_str in tf_name_to_pos:
@@ -2726,7 +2726,7 @@ def fit_nomos_core(
                     continue
             else:
                 continue
-            p_idx = np.where(pert_arr == p_lbl)[0]
+            p_idx = np.where((pert_arr == p_lbl) & ~ctrl_mask)[0]
             n_p = len(p_idx)
             if n_p < 2:
                 continue
