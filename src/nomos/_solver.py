@@ -61,23 +61,19 @@ def _eb_batch_prior_dof(var_b: np.ndarray, var_pool: np.ndarray, c_dof: float) -
 
 
 def _is_missing_label(v: object) -> bool:
-    return (
-        v is None or v is pd.NA or v is pd.NaT
-        or (isinstance(v, (float, np.floating)) and math.isnan(float(v)))
-        or (isinstance(v, np.datetime64) and bool(np.isnat(v)))
-    )
+    return v is None or v is pd.NA or (isinstance(v, (float, np.floating)) and math.isnan(float(v)))
 
 
 def _sanitize_group_labels(labels: np.ndarray) -> np.ndarray:
-    """Normalize group/batch/perturbation labels so None/NaN/pd.NA/NaT stay hashable and sortable."""
-    arr = np.asarray(labels).reshape(-1)
-    needs_sanitize = (
-        arr.dtype == object
-        or (np.issubdtype(arr.dtype, np.floating) and bool(np.isnan(arr).any()))
-        or (np.issubdtype(arr.dtype, np.datetime64) and bool(np.isnat(arr).any()))
-    )
-    if needs_sanitize:
+    """Normalize group/batch/perturbation labels so None/NaN/pd.NA stay hashable and sortable."""
+    arr = np.asarray(labels)
+    arr = arr if arr.ndim == 1 else arr.reshape(-1)
+    if arr.dtype == object:
+        if arr.size == 0 or pd.api.types.infer_dtype(arr, skipna=False) == "string":
+            return arr
         return np.array(["__nomos_missing__" if _is_missing_label(v) else str(v) for v in arr], dtype=object)
+    if np.issubdtype(arr.dtype, np.floating) and bool(np.isnan(arr).any()):
+        return np.array(["__nomos_missing__" if math.isnan(float(v)) else str(v) for v in arr], dtype=object)
     return arr
 
 
@@ -1352,7 +1348,8 @@ def fit_nomos_core(
     pert_arr = None
     ctrl_lbl = control_label
     if perturbation_labels is not None:
-        raw_pert = np.asarray(perturbation_labels).reshape(-1)
+        raw_pert = np.asarray(perturbation_labels)
+        raw_pert = raw_pert if raw_pert.ndim == 1 else raw_pert.reshape(-1)
         if len(raw_pert) != N_all:
             raise ValueError(f"perturbation_key length ({len(raw_pert)}) does not match number of cells ({N_all}).")
         pert_arr = _sanitize_group_labels(raw_pert)
@@ -1360,15 +1357,13 @@ def fit_nomos_core(
     if pert_arr is not None:
         if control_label is None:
             raise ValueError("control_label must be specified when perturbation_key is provided.")
-        if pert_arr.dtype == object:
-            v_ctrl = (
-                raw_pert.dtype.type(control_label)
-                if (raw_pert.dtype != object and np.issubdtype(raw_pert.dtype, np.floating)
-                    and isinstance(control_label, (int, float, np.number))
-                    and not isinstance(control_label, (bool, np.bool_)))
-                else control_label
-            )
+        if pert_arr is not raw_pert:
+            is_num = isinstance(control_label, (int, float, np.number)) and not isinstance(control_label, (bool, np.bool_))
+            v_ctrl = raw_pert.dtype.type(control_label) if (np.issubdtype(raw_pert.dtype, np.floating) and is_num) else control_label
             ctrl_lbl = "__nomos_missing__" if _is_missing_label(v_ctrl) else str(v_ctrl)
+            n_unassigned = int((pert_arr == "__nomos_missing__").sum())
+            if n_unassigned > 0 and ctrl_lbl != "__nomos_missing__":
+                warnings.warn(f"Skipping {n_unassigned} cells with missing perturbation_key labels (None/NaN/pd.NA).", UserWarning, stacklevel=2)
         ctrl_mask = (pert_arr == ctrl_lbl)
         n_ctrl = int(ctrl_mask.sum())
         if n_ctrl < 8:

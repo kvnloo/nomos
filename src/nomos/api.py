@@ -105,14 +105,10 @@ def _extract_obs_column(data, key_or_arr, arg_name: str, dtype=None) -> Optional
         return np.asarray(arr)
     is_float = np.issubdtype(np.dtype(dtype), np.floating)
     if isinstance(arr, (pd.Series, pd.Index, pd.api.extensions.ExtensionArray)):
-        try:
-            return arr.to_numpy(dtype=dtype, na_value=np.nan) if is_float else arr.to_numpy(dtype=dtype)
-        except (TypeError, ValueError):
-            if not is_float:
-                raise
+        return arr.to_numpy(dtype=dtype, na_value=np.nan) if is_float else arr.to_numpy(dtype=dtype)
     raw = np.asarray(arr)
     if is_float and raw.dtype == object:
-        return np.array([np.nan if (v is None or v is pd.NA or v is pd.NaT) else v for v in raw.ravel()], dtype=dtype).reshape(raw.shape)
+        return np.array([np.nan if (v is None or v is pd.NA) else v for v in raw.ravel()], dtype=dtype).reshape(raw.shape)
     return np.asarray(raw, dtype=dtype)
 
 

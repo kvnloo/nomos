@@ -1326,65 +1326,62 @@ def test_v213_empty_zero_column_input_and_meniscus_empty_latent():
 
 
 def test_perturbation_key_with_missing_values():
-    """Missing values (None, Categorical NaN, nullable string pd.NA) in perturbation_key do not crash fit()."""
-    import anndata as ad
+    """Missing values (None, Categorical NaN, nullable string pd.NA, float64 NaN) warn and match clean fits."""
+    from nomos._solver import _sanitize_group_labels
 
     rng = np.random.default_rng(101)
     N_ctrl, N_pert, N_na, G = 80, 40, 20, 12
     X = rng.normal(size=(N_ctrl + N_pert + N_na, G)).astype(np.float32)
     X[N_ctrl : N_ctrl + N_pert, 0] -= 3.5; X[N_ctrl : N_ctrl + N_pert, 5] -= 3.0
-    genes = [f"G{i}" for i in range(G)]
-    obs_idx = [f"c{i}" for i in range(N_ctrl + N_pert + N_na)]
-    ref = nomos.Nomos(device="cpu", seed=42).fit(
-        X[: N_ctrl + N_pert], gene_names=genes, tf_names=genes[:3],
-        perturbation_key=np.array(["NT"] * N_ctrl + ["G0"] * N_pert), control_label="NT", compute_fdr=False,
-    )
+    genes, obs_idx = [f"G{i}" for i in range(G)], [f"c{i}" for i in range(N_ctrl + N_pert + N_na)]
+    clean_obj = np.array(["NT"] * N_ctrl + ["G0"] * N_pert, dtype=object)
+    assert _sanitize_group_labels(clean_obj) is clean_obj
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        ref = nomos.Nomos(device="cpu", seed=42).fit(X[: N_ctrl + N_pert], gene_names=genes, tf_names=genes[:3], perturbation_key=clean_obj, control_label="NT", compute_fdr=False)
+    assert not [w for w in rec if "perturbation_key" in str(w.message)]
     for col in (
         np.array(["NT"] * N_ctrl + ["G0"] * N_pert + [None] * N_na, dtype=object),
         pd.Categorical(["NT"] * N_ctrl + ["G0"] * N_pert + [np.nan] * N_na),
         pd.Series(["NT"] * N_ctrl + ["G0"] * N_pert + [pd.NA] * N_na, index=obs_idx, dtype="string"),
     ):
         adata = ad.AnnData(X=X.copy(), obs=pd.DataFrame({"pert": col}, index=obs_idx), var=pd.DataFrame(index=genes))
-        res = nomos.Nomos(device="cpu", seed=42).fit(
-            adata, tf_names=genes[:3], perturbation_key="pert", control_label="NT", compute_fdr=False
-        )
+        with pytest.warns(UserWarning, match=f"Skipping {N_na} cells"):
+            res = nomos.Nomos(device="cpu", seed=42).fit(adata, tf_names=genes[:3], perturbation_key="pert", control_label="NT", compute_fdr=False)
         np.testing.assert_allclose(res.weights, ref.weights, atol=1e-5)
+
+    f_genes = ["1.0"] + genes[1:]
+    ref_f = nomos.Nomos(device="cpu", seed=42).fit(X[: N_ctrl + N_pert], gene_names=f_genes, tf_names=f_genes[:3], perturbation_key=np.array([0.0] * N_ctrl + [1.0] * N_pert), control_label=0, compute_fdr=False)
+    with pytest.warns(UserWarning, match=f"Skipping {N_na} cells"):
+        res_f = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=f_genes, tf_names=f_genes[:3], perturbation_key=np.array([0.0] * N_ctrl + [1.0] * N_pert + [np.nan] * N_na), control_label=0, compute_fdr=False)
+    np.testing.assert_allclose(res_f.weights, ref_f.weights, atol=1e-5)
 
 
 def test_float_nan_and_pd_na_split_batch_keys_preserve_missing_stratum():
-    """float64 NaN and nullable pd.NA split_key/batch_key keep the missing stratum in Mirror e-BH and Mantel-Haenszel fusion."""
-    from nomos._solver import _sanitize_group_labels
-
+    """float64 NaN and nullable pd.NA split_key/batch_key match an explicit string missing stratum."""
     rng = np.random.default_rng(102)
     genes = [f"G{i}" for i in range(12)]
     X = rng.normal(size=(160, 12)).astype(np.float32)
-    res_sp = nomos.Nomos(device="cpu", seed=42).fit(
-        X, gene_names=genes, tf_names=genes[:3], split_key=np.array([np.nan] * 90 + [1.0] * 70, dtype=np.float64), compute_fdr=True
-    )
-    assert res_sp.qvalues is not None and res_sp.selected is not None
-    assert list(_sanitize_group_labels(pd.Series(["A", pd.NA, None], dtype=object))) == ["A", "__nomos_missing__", "__nomos_missing__"]
+    sp_ref = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:3], split_key=np.array(["__nomos_missing__"] * 90 + ["1.0"] * 70), compute_fdr=True)
+    for sp_col in (np.array([np.nan] * 90 + [1.0] * 70, dtype=np.float64), pd.Series([pd.NA] * 90 + ["1.0"] * 70, dtype="string")):
+        res_sp = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:3], split_key=sp_col, compute_fdr=True)
+        assert res_sp.qvalues is not None and res_sp.selected is not None
+        np.testing.assert_allclose(res_sp.weights, sp_ref.weights, atol=1e-5)
+        np.testing.assert_allclose(res_sp.qvalues, sp_ref.qvalues, atol=1e-5)
+        np.testing.assert_array_equal(res_sp.selected, sp_ref.selected)
 
     X_bp = rng.normal(size=(160, 12)).astype(np.float32)
     X_bp[40:80, 0] -= 3.5; X_bp[40:80, 5] -= 3.0
     pert = np.array(["NT"] * 40 + ["G0"] * 40 + ["NT"] * 40 + ["G0"] * 40)
-    r_nan = nomos.Nomos(device="cpu", seed=42).fit(
-        X_bp, gene_names=genes, tf_names=genes[:3],
-        batch_key=np.array([np.nan] * 80 + [1.0] * 80, dtype=np.float64),
-        perturbation_key=pert, control_label="NT", compute_fdr=False,
-    )
-    r_str = nomos.Nomos(device="cpu", seed=42).fit(
-        X_bp, gene_names=genes, tf_names=genes[:3],
-        batch_key=np.array(["missing"] * 80 + ["1.0"] * 80),
-        perturbation_key=pert, control_label="NT", compute_fdr=False,
-    )
-    assert r_nan.weights[0, 5] > 0.35
-    np.testing.assert_allclose(r_nan.weights, r_str.weights, atol=1e-5)
+    r_str = nomos.Nomos(device="cpu", seed=42).fit(X_bp, gene_names=genes, tf_names=genes[:3], batch_key=np.array(["missing"] * 80 + ["1.0"] * 80), perturbation_key=pert, control_label="NT", compute_fdr=False)
+    for bk_col in (np.array([np.nan] * 80 + [1.0] * 80, dtype=np.float64), pd.Series([pd.NA] * 80 + ["1.0"] * 80, dtype="string")):
+        r_na = nomos.Nomos(device="cpu", seed=42).fit(X_bp, gene_names=genes, tf_names=genes[:3], batch_key=bk_col, perturbation_key=pert, control_label="NT", compute_fdr=False)
+        assert r_na.weights[0, 5] > 0.35
+        np.testing.assert_allclose(r_na.weights, r_str.weights, atol=1e-5)
 
 
 def test_pseudotime_object_and_nullable_pd_na():
     """Pseudotime columns containing pd.NA or None coerce missing entries to NaN without raising TypeError."""
-    import anndata as ad
-
     rng = np.random.default_rng(103)
     N, G = 120, 10
     genes, obs_idx = [f"G{i}" for i in range(G)], [f"c{i}" for i in range(N)]
@@ -1400,7 +1397,5 @@ def test_pseudotime_object_and_nullable_pd_na():
         adata = ad.AnnData(X=X.copy(), obs=pd.DataFrame({"pt": col}, index=obs_idx), var=pd.DataFrame(index=genes))
         res = nomos.Nomos(device="cpu", seed=42).fit(adata, tf_names=genes[:3], pseudotime="pt", compute_fdr=False)
         np.testing.assert_allclose(res.weights, ref.weights, atol=1e-5)
-    res_raw = nomos.Nomos(device="cpu", seed=42).fit(
-        X, gene_names=genes, tf_names=genes[:3], pseudotime=np.array(list(pt_vals[:-5]) + [pd.NA] * 5, dtype=object), compute_fdr=False
-    )
+    res_raw = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:3], pseudotime=np.array(list(pt_vals[:-5]) + [pd.NA] * 5, dtype=object), compute_fdr=False)
     np.testing.assert_allclose(res_raw.weights, ref.weights, atol=1e-5)
