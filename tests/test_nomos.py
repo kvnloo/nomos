@@ -1409,3 +1409,82 @@ def test_pseudotime_object_and_nullable_pd_na():
         np.testing.assert_allclose(res.weights, ref.weights, atol=1e-5)
     res_raw = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:3], pseudotime=np.array(list(pt_vals[:-5]) + [pd.NA] * 5, dtype=object), compute_fdr=False)
     np.testing.assert_allclose(res_raw.weights, ref.weights, atol=1e-5)
+
+
+def test_canonical_row_fingerprints_and_order():
+    """Row fingerprints and canonical order are invariant to row/col shuffles, storage format, zeros, and chunks."""
+    from nomos._canonical import canonical_row_fingerprints, canonical_row_order
+
+    rng = np.random.default_rng(7)
+    X = rng.poisson(1.5, size=(120, 35)).astype(np.float32)
+    X = np.vstack([X, X[:15], np.zeros((5, 35), dtype=np.float32)])
+    rperm, cperm = rng.permutation(X.shape[0]), rng.permutation(X.shape[1])
+
+    fp1_d, fp2_d = canonical_row_fingerprints(X, chunk_size=37)
+    fp1_s, fp2_s = canonical_row_fingerprints(sp.csr_matrix(X), chunk_size=53)
+    fp1_c, fp2_c = canonical_row_fingerprints(sp.csc_matrix(X), chunk_size=29)
+    X_neg0 = X.astype(np.float64); X_neg0[X_neg0 == 0.0] = -0.0
+    fp1_n0, fp2_n0 = canonical_row_fingerprints(X_neg0, chunk_size=41)
+    X_ez = sp.csr_matrix(X); X_ez.data[:4] = 0.0
+    fp1_ez, fp2_ez = canonical_row_fingerprints(X_ez, chunk_size=31)
+    fp1_ez_d, fp2_ez_d = canonical_row_fingerprints(X_ez.toarray(), chunk_size=31)
+    for a1, a2 in ((fp1_s, fp2_s), (fp1_c, fp2_c), (fp1_n0, fp2_n0)):
+        np.testing.assert_array_equal(fp1_d, a1)
+        np.testing.assert_array_equal(fp2_d, a2)
+    np.testing.assert_array_equal(fp1_ez, fp1_ez_d)
+    np.testing.assert_array_equal(fp2_ez, fp2_ez_d)
+
+    fp1_cp, fp2_cp = canonical_row_fingerprints(X[:, cperm], chunk_size=47)
+    np.testing.assert_array_equal(fp1_d, fp1_cp)
+    np.testing.assert_array_equal(fp2_d, fp2_cp)
+    np.testing.assert_array_equal(canonical_row_order(fp1_d, fp2_d, 0), canonical_row_order(fp1_cp, fp2_cp, 0))
+
+    fp1_rp, fp2_rp = canonical_row_fingerprints(X[rperm], chunk_size=43)
+    np.testing.assert_array_equal(fp1_d[rperm], fp1_rp)
+    np.testing.assert_array_equal(fp2_d[rperm], fp2_rp)
+    h1_0 = canonical_row_order(fp1_d, fp2_d, 3)[: X.shape[0] // 2]
+    h1_p = canonical_row_order(fp1_rp, fp2_rp, 3)[: X.shape[0] // 2]
+    np.testing.assert_array_equal(np.sort(fp1_d[h1_0]), np.sort(fp1_rp[h1_p]))
+    np.testing.assert_array_equal(np.sort(fp2_d[h1_0]), np.sort(fp2_rp[h1_p]))
+
+
+def test_row_order_invariance_mirror_fdr(tmp_path):
+    """Row permutations preserve Mirror e-BH FDR calls across seeds, counts, continuous, duplicates, and backed h5ad."""
+    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=1400, n_genes=180, n_tfs=18, seed=11)
+    N, G = Y.shape
+
+    for sd in (0, 1, 2):
+        perm = np.random.default_rng(100 + sd).permutation(N)
+        r0 = nomos.fit(sp.csr_matrix(Y), tf_names=tfs, gene_names=genes, device="cpu", seed=sd, compute_fdr=True)
+        rp = nomos.fit(sp.csr_matrix(Y[perm]), tf_names=tfs, gene_names=genes, device="cpu", seed=sd, compute_fdr=True)
+        assert int(r0.selected.sum()) >= 15
+        np.testing.assert_array_equal(r0.selected, rp.selected)
+        np.testing.assert_allclose(r0.weights, rp.weights, atol=1e-5)
+
+    for X_case in (np.log1p(Y * 4.0).astype(np.float32), np.vstack([Y, Y[:100], np.zeros((10, G), dtype=np.float32)])):
+        perm = np.random.default_rng(202).permutation(X_case.shape[0])
+        r0 = nomos.fit(X_case, tf_names=tfs, gene_names=genes, device="cpu", seed=5, compute_fdr=True)
+        rp = nomos.fit(X_case[perm], tf_names=tfs, gene_names=genes, device="cpu", seed=5, compute_fdr=True)
+        assert int(r0.selected.sum()) >= 15
+        np.testing.assert_array_equal(r0.selected, rp.selected)
+        np.testing.assert_allclose(r0.weights, rp.weights, atol=1e-5)
+
+    p0, p1 = tmp_path / "orig.h5ad", tmp_path / "shuf.h5ad"
+    perm_b = np.random.default_rng(303).permutation(N)
+    ad.AnnData(X=sp.csr_matrix(Y), var=pd.DataFrame(index=genes)).write_h5ad(p0)
+    ad.AnnData(X=sp.csr_matrix(Y[perm_b]), var=pd.DataFrame(index=genes)).write_h5ad(p1)
+    a0, a1 = ad.read_h5ad(p0, backed="r"), ad.read_h5ad(p1, backed="r")
+    try:
+        rb0 = nomos.fit(a0, tf_names=tfs, device="cpu", seed=0, compute_fdr=True)
+        rb1 = nomos.fit(a1, tf_names=tfs, device="cpu", seed=0, compute_fdr=True)
+        np.testing.assert_array_equal(rb0.selected, rb1.selected)
+        np.testing.assert_allclose(rb0.weights, rb1.weights, atol=1e-5)
+    finally:
+        a0.file.close(); a1.file.close()
+
+    cperm = np.random.default_rng(404).permutation(G)
+    inv_c = np.argsort(cperm)
+    rc0 = nomos.fit(Y, tf_names=tfs, gene_names=genes, device="cpu", seed=0, compute_fdr=True)
+    rc1 = nomos.fit(Y[:, cperm], tf_names=tfs, gene_names=[genes[i] for i in cperm], device="cpu", seed=0, compute_fdr=True)
+    np.testing.assert_array_equal(rc0.selected, rc1.selected[:, inv_c])
+    np.testing.assert_allclose(rc0.weights, rc1.weights[:, inv_c], atol=0.0)

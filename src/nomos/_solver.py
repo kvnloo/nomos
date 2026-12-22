@@ -27,6 +27,7 @@ from scipy.spatial import cKDTree
 from ._canonical import (
     StreamingCanonicalTransform,
     _adaptive_chunk_size,
+    canonical_row_order,
     ensure_sliceable,
     gavish_donoho_rank,
     gavish_donoho_rank_from_trace,
@@ -1398,6 +1399,10 @@ def fit_nomos_core(
     transform = StreamingCanonicalTransform(chunk_size=cs, seed=seed).fit(
         X, tf_indices=tf_idx, device=dev, batch_ids=batch_ids, n_batches=n_batches
     )
+    row_fp1, row_fp2 = transform._row_fp1, transform._row_fp2
+    transform._row_fp1 = None
+    transform._row_fp2 = None
+    sub_order = canonical_row_order(row_fp1, row_fp2, seed + 1) if N > 512 else None
     kappa = transform.kappa_shot
     active_mask = transform.active_mask
     if not np.any(active_mask):
@@ -1430,9 +1435,8 @@ def fit_nomos_core(
         if eff_split_labels is not None:
             is_h1_all = _balanced_group_split(np.asarray(eff_split_labels))
         else:
-            rng_sp = np.random.default_rng(seed)
             is_h1_all = np.zeros(N, dtype=bool)
-            is_h1_all[rng_sp.permutation(N)[: N // 2]] = True
+            is_h1_all[canonical_row_order(row_fp1, row_fp2, seed)[: N // 2]] = True
     cv_group_mask = _balanced_group_split(np.asarray(eff_split_labels)) if eff_split_labels is not None else None
 
     # Pure memory-tiling switch: materialize (G x G) only when G <= 2,048 (<= 32 MB);
@@ -1479,7 +1483,7 @@ def fit_nomos_core(
             diag_h1 = torch.zeros(G, dtype=torch.float64, device=dev)
             n_h1, n_h2 = 0, 0
 
-    cloud_idx = np.unique(np.linspace(0, N - 1, min(N, 512), dtype=int))
+    cloud_idx = np.sort(sub_order[:512]) if (N > 512 and sub_order is not None) else np.arange(N, dtype=int)
     cloud_set = set(cloud_idx.tolist())
     cloud_rows = []
 
@@ -2363,7 +2367,7 @@ def fit_nomos_core(
     # ------------------------------------------------------------------
     # Keep cyclic buffer <= 64M floats (~256 MB GPU-resident!) via evenly spaced stratification when N*T > 64M
     N_cyc = min(N, max(32_768, int(64_000_000 // max(T, 1))))
-    cyc_idx = np.unique(np.linspace(0, N - 1, N_cyc, dtype=int)) if N > N_cyc else None
+    cyc_idx = np.sort(sub_order[:N_cyc]) if (N > N_cyc and sub_order is not None) else None
     N_cyc = int(len(cyc_idx)) if cyc_idx is not None else N
     cyc_set = set(cyc_idx.tolist()) if cyc_idx is not None else None
     Z_tf_cyc = np.empty((N_cyc, T), dtype=np.float32)
@@ -2429,7 +2433,13 @@ def fit_nomos_core(
             Z_tf_cyc = (Zc64 - (Uc64 * sh_np[None, :]) @ coef).astype(np.float32)
         del Uc64, Zc64, Ub_cyc
 
-    cyc_split = (cv_group_mask[cyc_idx] if cyc_idx is not None else cv_group_mask) if cv_group_mask is not None else None
+    if cv_group_mask is not None:
+        cyc_split = cv_group_mask[cyc_idx] if cyc_idx is not None else cv_group_mask
+    else:
+        fp1_c = row_fp1[cyc_idx] if cyc_idx is not None else row_fp1
+        fp2_c = row_fp2[cyc_idx] if cyc_idx is not None else row_fp2
+        cyc_split = np.zeros(N_cyc, dtype=bool)
+        cyc_split[canonical_row_order(fp1_c, fp2_c, seed + 29)[: N_cyc // 2]] = True
     W_cyc, lam_cyc = _cyclic_nongaussian_core(Z_tf_cyc, active_mask[tf_idx], dev, seed=seed, split_mask=cyc_split)
     del Z_tf_cyc
     if lam_cyc > 0.0:
@@ -2846,9 +2856,14 @@ def fit_nomos_core(
             W_pert = _map_mutilated_sem_update(W_pert, Xw_po_rows, Yw_po_rows, tf_idx, s_pos_rows, prior_mask=prior_mask).astype(np.float32)
             W_pert = _mask_inactive_weights(W_pert, active_mask, tf_idx, prior_mask=prior_mask)
 
+    if cv_group_mask is not None:
+        epi_split = cv_group_mask
+    else:
+        epi_split = np.zeros(N, dtype=bool)
+        epi_split[canonical_row_order(row_fp1, row_fp2, seed + 17)[: N // 2]] = True
     epi_info = _fit_cv_epistasis_chunked(
         X, transform, tf_idx, active_mask, dev, seed=seed, chunk_size=cs,
-        batch_ids=batch_ids, mu_batch_t=mu_batch_t, cv_split_mask=cv_group_mask,
+        batch_ids=batch_ids, mu_batch_t=mu_batch_t, cv_split_mask=epi_split,
     )
 
     # 7. Mirror e-BH selection

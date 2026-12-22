@@ -38,6 +38,101 @@ def _adaptive_chunk_size(chunk_size: int, G: int) -> int:
     """Cap row chunk size so a single dense float32 chunk stays <= ~128 MB even at G = 35,000+."""
     return max(512, min(int(chunk_size), int(32_000_000 // max(int(G), 1))))
 
+_SM64_C1 = np.uint64(0xBF58476D1CE4E5B9)
+_SM64_C2 = np.uint64(0x94D049BB133111EB)
+
+
+def _splitmix64(x: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore"):
+        z = np.asarray(x, dtype=np.uint64)
+        z = (z ^ (z >> np.uint64(30))) * _SM64_C1
+        z = (z ^ (z >> np.uint64(27))) * _SM64_C2
+        return z ^ (z >> np.uint64(31))
+
+
+def canonical_row_fingerprints(X, chunk_size: int = 8192) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Exact 128-bit content fingerprints `(fp1, fp2)` per row via commutative mod-2^64
+    summation over nonzero IEEE-754 float64 bit patterns. Bit-for-bit invariant to
+    row/column permutations, chunk boundaries, and sparse vs dense storage.
+    """
+    X = ensure_sliceable(X)
+    N, G = X.shape
+    fp1 = np.zeros(N, dtype=np.uint64)
+    fp2 = np.zeros(N, dtype=np.uint64)
+    if N == 0 or G == 0:
+        return fp1, fp2
+    is_sp_hint = sp.issparse(X[0:1])
+    cs_fp = int(chunk_size) if is_sp_hint else max(64, min(int(chunk_size), 4_000_000 // max(int(G), 1)))
+    col_sig = np.zeros(G, dtype=np.uint64)
+
+    def _iter_chunks():
+        for s in range(0, N, cs_fp):
+            e = min(s + cs_fp, N)
+            blk = X[s:e]
+            if sp.issparse(blk):
+                if not sp.isspmatrix_csr(blk):
+                    blk = blk.tocsr()
+                if not blk.has_canonical_format:
+                    blk.sum_duplicates()
+                if blk.nnz == 0:
+                    continue
+                d64 = np.ascontiguousarray(blk.data, dtype=np.float64)
+                yield s, e, True, d64 != 0.0, d64.view(np.uint64), blk.indices, blk.indptr
+            else:
+                d64 = np.ascontiguousarray(blk, dtype=np.float64)
+                yield s, e, False, d64 != 0.0, d64.view(np.uint64), None, None
+
+    with np.errstate(over="ignore", under="ignore"):
+        for _, _, is_sp, nz, vb, cols, _ in _iter_chunks():
+            h = np.where(nz, _splitmix64(vb), np.uint64(0))
+            if is_sp:
+                np.add.at(col_sig, cols, h)
+            else:
+                col_sig += h.sum(axis=0, dtype=np.uint64)
+        col_sig2 = _splitmix64(col_sig)
+        for s, e, is_sp, nz, vb, cols, indptr in _iter_chunks():
+            if is_sp:
+                for out, terms in (
+                    (fp1, np.where(nz, _splitmix64(vb ^ col_sig[cols]), np.uint64(0))),
+                    (fp2, np.where(nz, _splitmix64(vb + col_sig2[cols]), np.uint64(0))),
+                ):
+                    csum = np.empty(terms.size + 1, dtype=np.uint64)
+                    csum[0] = np.uint64(0)
+                    np.cumsum(terms, dtype=np.uint64, out=csum[1:])
+                    out[s:e] = csum[indptr[1:]] - csum[indptr[:-1]]
+            else:
+                fp1[s:e] = np.where(nz, _splitmix64(vb ^ col_sig[None, :]), np.uint64(0)).sum(axis=1, dtype=np.uint64)
+                fp2[s:e] = np.where(nz, _splitmix64(vb + col_sig2[None, :]), np.uint64(0)).sum(axis=1, dtype=np.uint64)
+    return fp1, fp2
+
+
+def canonical_row_order(fp1: np.ndarray, fp2: np.ndarray, seed: int) -> np.ndarray:
+    """
+    Seed-keyed pseudorandom permutation of row indices determined solely by content
+    fingerprints `(fp1, fp2)`. Exact duplicate rows receive distinct copy ranks `0..m-1`
+    and independent pseudorandom keys so half-splits remain exchangeable and yield
+    identical cell multisets under any input row permutation.
+    """
+    f1 = np.asarray(fp1, dtype=np.uint64)
+    f2 = np.asarray(fp2, dtype=np.uint64)
+    n = int(f1.size)
+    if n <= 1:
+        return np.arange(n, dtype=np.int64)
+    ord_fp = np.lexsort((f2, f1))
+    f1_s = f1[ord_fp]
+    f2_s = f2[ord_fp]
+    new_grp = np.empty(n, dtype=bool)
+    new_grp[0] = True
+    new_grp[1:] = (f1_s[1:] != f1_s[:-1]) | (f2_s[1:] != f2_s[:-1])
+    idx_u = np.arange(n, dtype=np.uint64)
+    grp_start = np.maximum.accumulate(np.where(new_grp, idx_u, np.uint64(0)))
+    copy_rank_s = idx_u - grp_start
+    seed_mix = _splitmix64(np.uint64(int(seed) & 0xFFFFFFFFFFFFFFFF))
+    with np.errstate(over="ignore"):
+        key_s = _splitmix64(f1_s ^ _splitmix64(f2_s ^ _splitmix64(copy_rank_s ^ seed_mix)))
+    return ord_fp[np.lexsort((copy_rank_s, f2_s, f1_s, key_s))].astype(np.int64, copy=False)
+
 
 def detect_shot_noise_kappa(X, chunk_size: int = 8192) -> float:
     """
@@ -159,12 +254,20 @@ class UnifiedCopulaMapper:
         self._t_dev: Optional[torch.device] = None
 
     def fit_from_matrix(
-        self, X, active_mask: np.ndarray, mean_raw: np.ndarray, std_raw: np.ndarray
+        self,
+        X,
+        active_mask: np.ndarray,
+        mean_raw: np.ndarray,
+        std_raw: np.ndarray,
+        row_order: Optional[np.ndarray] = None,
     ) -> "UnifiedCopulaMapper":
         X = ensure_sliceable(X)
         N, G = X.shape
         K = min(N, self.max_knots)
-        idx = np.linspace(0, N - 1, K, dtype=int) if N > K else np.arange(N, dtype=int)
+        if N > K:
+            idx = np.sort(row_order[:K]) if row_order is not None else np.linspace(0, N - 1, K, dtype=int)
+        else:
+            idx = np.arange(N, dtype=int)
         # Check sparsity on the extracted slice (handles backed AnnData CSRDataset safely!)
         if N <= K:
             sub_raw = X[0:N]
@@ -328,6 +431,8 @@ class StreamingCanonicalTransform:
         self.std_cp: Optional[np.ndarray] = None
         self.std_log: Optional[np.ndarray] = None
         self.copula_mapper: Optional[UnifiedCopulaMapper] = None
+        self._row_fp1: Optional[np.ndarray] = None
+        self._row_fp2: Optional[np.ndarray] = None
         self._t_dev: Optional[torch.device] = None
 
     def _chunk_ell_eff_np(self, blk: np.ndarray, lp: Optional[np.ndarray] = None) -> np.ndarray:
@@ -352,6 +457,8 @@ class StreamingCanonicalTransform:
         self.n_cells = N
         cs = _adaptive_chunk_size(self.chunk_size, G)
         self.kappa_shot = detect_shot_noise_kappa(X, chunk_size=cs)
+        self._row_fp1, self._row_fp2 = canonical_row_fingerprints(X, chunk_size=cs)
+        sub_order = canonical_row_order(self._row_fp1, self._row_fp2, self.seed + 1) if N > 8192 else None
 
         use_gpu = (device is not None and device.type == "cuda")
         if use_gpu:
@@ -442,7 +549,7 @@ class StreamingCanonicalTransform:
             if self.rho_lib > 0.0:
                 # Gene-chunked exposure median (bounded ~256 MB RAM even at G = 35,000!)
                 n_ref = min(N, 16384)
-                ref_idx = np.linspace(0, N - 1, n_ref, dtype=int)
+                ref_idx = np.sort(sub_order[:n_ref]) if (N > n_ref and sub_order is not None) else np.arange(N, dtype=int)
                 lp_ref = libs_pool_all[ref_idx, None]
                 self.med_log_lgo = np.zeros(G, dtype=np.float64)
                 g_blk = 2048
@@ -703,7 +810,7 @@ class StreamingCanonicalTransform:
                 self.mean_raw = np.where(self.active_mask, cm_mean, 0.0)
                 self.std_raw = np.where(self.active_mask & (cm_std > 1e-30), cm_std, 1.0)
                 K_c = min(N, 8192)
-                idx_c = np.linspace(0, N - 1, K_c, dtype=int) if N > K_c else np.arange(N, dtype=int)
+                idx_c = np.sort(sub_order[:K_c]) if (N > K_c and sub_order is not None) else np.arange(N, dtype=int)
                 sub_c = np.empty((K_c, G), dtype=np.float32)
                 for s0 in range(0, K_c, 2048):
                     s1 = min(s0 + 2048, K_c)
@@ -715,7 +822,7 @@ class StreamingCanonicalTransform:
                 self.copula_mapper = UnifiedCopulaMapper().fit_from_matrix(sub_c, self.active_mask, self.mean_raw, self.std_raw)
                 del sub_c
             else:
-                self.copula_mapper = UnifiedCopulaMapper().fit_from_matrix(X, self.active_mask, self.mean_raw, self.std_raw)
+                self.copula_mapper = UnifiedCopulaMapper().fit_from_matrix(X, self.active_mask, self.mean_raw, self.std_raw, row_order=sub_order)
 
         self._t_dev = None
         return self
