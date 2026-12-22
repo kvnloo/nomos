@@ -26,7 +26,11 @@ from scipy.spatial import cKDTree
 
 from ._canonical import (
     StreamingCanonicalTransform,
+    _CYCLIC_SPLIT_SALT,
+    _SUBSAMPLE_SALT,
     _adaptive_chunk_size,
+    _gene_name_keys,
+    canonical_row_fingerprints,
     canonical_row_order,
     ensure_sliceable,
     gavish_donoho_rank,
@@ -702,8 +706,12 @@ def _cyclic_nongaussian_core(
         Z_tr = Za[split_mask]
         Z_va = Za[~split_mask]
     else:
-        Z_tr = Za[0::2]
-        Z_va = Za[1::2]
+        fp1_c, fp2_c = canonical_row_fingerprints(Z_tf_cpu[:, act_idx])
+        ord_c = canonical_row_order(fp1_c, fp2_c, _CYCLIC_SPLIT_SALT)
+        m_tr = np.zeros(N, dtype=bool)
+        m_tr[ord_c[: N // 2]] = True
+        Z_tr = Za[m_tr]
+        Z_va = Za[~m_tr]
     Nv = Z_va.shape[0]
     def _fit_noise_params(Z_arr: np.ndarray, W_fixed: Optional[torch.Tensor], max_steps: int = 60):
         Nm = Z_arr.shape[0]
@@ -890,9 +898,9 @@ def _fit_cv_epistasis_chunked(
     if cv_split_mask is not None and int(cv_split_mask.sum()) >= 10 and int((~cv_split_mask).sum()) >= 10:
         is_f0 = cv_split_mask.copy()
     else:
-        rng = np.random.default_rng(seed + 17)
+        fp1_e, fp2_e = canonical_row_fingerprints(X, chunk_size=cs, batch_ids=batch_ids)
         is_f0 = np.zeros(N, dtype=bool)
-        is_f0[rng.permutation(N)[: N // 2]] = True
+        is_f0[canonical_row_order(fp1_e, fp2_e, seed + 17)[: N // 2]] = True
     n_f0 = int(is_f0.sum())
     n_f1 = N - n_f0
     if n_f0 < 10 or n_f1 < 10:
@@ -1310,6 +1318,7 @@ def fit_nomos_core(
     perturbation_labels: Optional[np.ndarray] = None,
     control_label: Optional[object] = None,
     gene_names: Optional[list[str]] = None,
+    canonical_gene_names: bool = True,
     compute_fdr: bool = True,
     fdr_alpha: float = 0.05,
     device: str = "auto",
@@ -1396,13 +1405,32 @@ def fit_nomos_core(
             n_batches = len(b_cnt)
             batch_counts = b_cnt.astype(np.float64)
 
+    col_keys_box: list[Optional[np.ndarray]] = [_gene_name_keys(gene_names, G) if canonical_gene_names else None]
+    row_fp_cache: list[tuple[np.ndarray, np.ndarray]] = []
+    sub_order_cache: list[np.ndarray] = []
+
+    def _get_row_fingerprints() -> tuple[np.ndarray, np.ndarray]:
+        if not row_fp_cache:
+            row_fp_cache.append(
+                canonical_row_fingerprints(X, chunk_size=cs, col_keys=col_keys_box[0], batch_ids=batch_ids)
+            )
+        return row_fp_cache[0]
+
+    def _get_sub_order() -> np.ndarray:
+        if not sub_order_cache:
+            fp1_r, fp2_r = _get_row_fingerprints()
+            sub_order_cache.append(canonical_row_order(fp1_r, fp2_r, _SUBSAMPLE_SALT))
+        return sub_order_cache[0]
+
     transform = StreamingCanonicalTransform(chunk_size=cs, seed=seed).fit(
-        X, tf_indices=tf_idx, device=dev, batch_ids=batch_ids, n_batches=n_batches
+        X,
+        tf_indices=tf_idx,
+        device=dev,
+        batch_ids=batch_ids,
+        n_batches=n_batches,
+        row_order_fn=_get_sub_order,
+        col_keys_box=col_keys_box,
     )
-    row_fp1, row_fp2 = transform._row_fp1, transform._row_fp2
-    transform._row_fp1 = None
-    transform._row_fp2 = None
-    sub_order = canonical_row_order(row_fp1, row_fp2, seed + 1) if N > 512 else None
     kappa = transform.kappa_shot
     active_mask = transform.active_mask
     if not np.any(active_mask):
@@ -1435,8 +1463,9 @@ def fit_nomos_core(
         if eff_split_labels is not None:
             is_h1_all = _balanced_group_split(np.asarray(eff_split_labels))
         else:
+            fp1_m, fp2_m = _get_row_fingerprints()
             is_h1_all = np.zeros(N, dtype=bool)
-            is_h1_all[canonical_row_order(row_fp1, row_fp2, seed)[: N // 2]] = True
+            is_h1_all[canonical_row_order(fp1_m, fp2_m, seed)[: N // 2]] = True
     cv_group_mask = _balanced_group_split(np.asarray(eff_split_labels)) if eff_split_labels is not None else None
 
     # Pure memory-tiling switch: materialize (G x G) only when G <= 2,048 (<= 32 MB);
@@ -1483,7 +1512,7 @@ def fit_nomos_core(
             diag_h1 = torch.zeros(G, dtype=torch.float64, device=dev)
             n_h1, n_h2 = 0, 0
 
-    cloud_idx = np.sort(sub_order[:512]) if (N > 512 and sub_order is not None) else np.arange(N, dtype=int)
+    cloud_idx = np.sort(_get_sub_order()[:512]) if N > 512 else np.arange(N, dtype=int)
     cloud_set = set(cloud_idx.tolist())
     cloud_rows = []
 
@@ -2365,9 +2394,10 @@ def fit_nomos_core(
     # 3. T-Invariant Contractive Cyclic Non-Gaussian Flow
     #    Eliminates 1.5 TB PCIe re-streaming & duplicate kappa=1 chunk transforms!
     # ------------------------------------------------------------------
-    # Keep cyclic buffer <= 64M floats (~256 MB GPU-resident!) via evenly spaced stratification when N*T > 64M
+    # Keep cyclic buffer <= 64M floats (~256 MB GPU-resident!) via content-keyed subsampling when N*T > 64M
     N_cyc = min(N, max(32_768, int(64_000_000 // max(T, 1))))
-    cyc_idx = np.sort(sub_order[:N_cyc]) if (N > N_cyc and sub_order is not None) else None
+    cyc_idx = np.sort(_get_sub_order()[:N_cyc]) if N > N_cyc else None
+    sub_order_cache.clear()
     N_cyc = int(len(cyc_idx)) if cyc_idx is not None else N
     cyc_set = set(cyc_idx.tolist()) if cyc_idx is not None else None
     Z_tf_cyc = np.empty((N_cyc, T), dtype=np.float32)
@@ -2433,13 +2463,17 @@ def fit_nomos_core(
             Z_tf_cyc = (Zc64 - (Uc64 * sh_np[None, :]) @ coef).astype(np.float32)
         del Uc64, Zc64, Ub_cyc
 
-    if cv_group_mask is not None:
-        cyc_split = cv_group_mask[cyc_idx] if cyc_idx is not None else cv_group_mask
-    else:
-        fp1_c = row_fp1[cyc_idx] if cyc_idx is not None else row_fp1
-        fp2_c = row_fp2[cyc_idx] if cyc_idx is not None else row_fp2
-        cyc_split = np.zeros(N_cyc, dtype=bool)
-        cyc_split[canonical_row_order(fp1_c, fp2_c, seed + 29)[: N_cyc // 2]] = True
+    cyc_split = None
+    if int(active_mask[tf_idx].sum()) >= 2 and N_cyc >= 20:
+        cand_cyc = (cv_group_mask[cyc_idx] if cyc_idx is not None else cv_group_mask) if cv_group_mask is not None else None
+        if cand_cyc is not None and int(cand_cyc.sum()) >= 10 and int((~cand_cyc).sum()) >= 10:
+            cyc_split = cand_cyc
+        else:
+            fp1_r, fp2_r = _get_row_fingerprints()
+            fp1_c = fp1_r[cyc_idx] if cyc_idx is not None else fp1_r
+            fp2_c = fp2_r[cyc_idx] if cyc_idx is not None else fp2_r
+            cyc_split = np.zeros(N_cyc, dtype=bool)
+            cyc_split[canonical_row_order(fp1_c, fp2_c, _CYCLIC_SPLIT_SALT)[: N_cyc // 2]] = True
     W_cyc, lam_cyc = _cyclic_nongaussian_core(Z_tf_cyc, active_mask[tf_idx], dev, seed=seed, split_mask=cyc_split)
     del Z_tf_cyc
     if lam_cyc > 0.0:
@@ -2856,11 +2890,16 @@ def fit_nomos_core(
             W_pert = _map_mutilated_sem_update(W_pert, Xw_po_rows, Yw_po_rows, tf_idx, s_pos_rows, prior_mask=prior_mask).astype(np.float32)
             W_pert = _mask_inactive_weights(W_pert, active_mask, tf_idx, prior_mask=prior_mask)
 
-    if cv_group_mask is not None:
-        epi_split = cv_group_mask
-    else:
-        epi_split = np.zeros(N, dtype=bool)
-        epi_split[canonical_row_order(row_fp1, row_fp2, seed + 17)[: N // 2]] = True
+    epi_split = None
+    if T >= 2 and N >= 20 and int(active_mask.sum()) >= 2:
+        if cv_group_mask is not None and int(cv_group_mask.sum()) >= 10 and int((~cv_group_mask).sum()) >= 10:
+            epi_split = cv_group_mask
+        else:
+            fp1_r, fp2_r = _get_row_fingerprints()
+            epi_split = np.zeros(N, dtype=bool)
+            epi_split[canonical_row_order(fp1_r, fp2_r, seed + 17)[: N // 2]] = True
+    row_fp_cache.clear()
+    col_keys_box.clear()
     epi_info = _fit_cv_epistasis_chunked(
         X, transform, tf_idx, active_mask, dev, seed=seed, chunk_size=cs,
         batch_ids=batch_ids, mu_batch_t=mu_batch_t, cv_split_mask=epi_split,

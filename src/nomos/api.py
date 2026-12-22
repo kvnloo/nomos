@@ -243,6 +243,11 @@ class Nomos:
         fdr_alpha: float = 0.05,
     ) -> GRNResult:
         """Fit nomos on a cell-by-gene matrix (AnnData, numpy ndarray, scipy sparse, or DataFrame)."""
+        has_explicit_gene_names = (
+            gene_names is not None
+            or (hasattr(data, "X") and hasattr(data, "var_names"))
+            or isinstance(data, pd.DataFrame)
+        )
         X, gnames = _extract_matrix_and_names(data, gene_names=gene_names, layer=layer)
         G = len(gnames)
         if G == 0:
@@ -317,6 +322,7 @@ class Nomos:
             perturbation_labels=pert_arr,
             control_label=control_label,
             gene_names=gnames,
+            canonical_gene_names=has_explicit_gene_names,
             compute_fdr=compute_fdr,
             fdr_alpha=fdr_alpha,
             device=self.device,

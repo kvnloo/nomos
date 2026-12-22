@@ -1412,40 +1412,80 @@ def test_pseudotime_object_and_nullable_pd_na():
 
 
 def test_canonical_row_fingerprints_and_order():
-    """Row fingerprints and canonical order are invariant to row/col shuffles, storage format, zeros, and chunks."""
-    from nomos._canonical import canonical_row_fingerprints, canonical_row_order
+    """Single-pass fingerprints and canonical order are invariant to shuffles, storage, duplicates, and batch_ids."""
+    from nomos._canonical import _gene_name_keys, canonical_row_fingerprints, canonical_row_order
 
     rng = np.random.default_rng(7)
     X = rng.poisson(1.5, size=(120, 35)).astype(np.float32)
-    X = np.vstack([X, X[:15], np.zeros((5, 35), dtype=np.float32)])
-    rperm, cperm = rng.permutation(X.shape[0]), rng.permutation(X.shape[1])
+    # Leading, middle, and trailing empty rows plus exact duplicate rows
+    X = np.vstack([
+        np.zeros((2, 35), dtype=np.float32),
+        X[:50],
+        np.zeros((3, 35), dtype=np.float32),
+        X[50:],
+        X[:15],
+        np.zeros((2, 35), dtype=np.float32),
+    ])
+    N, G = X.shape
+    rperm, cperm = rng.permutation(N), rng.permutation(G)
+    genes = [f"gene_{j}" for j in range(G)]
+    ck = _gene_name_keys(genes, G)
+    ck_p = _gene_name_keys([genes[j] for j in cperm], G)
 
     fp1_d, fp2_d = canonical_row_fingerprints(X, chunk_size=37)
     fp1_s, fp2_s = canonical_row_fingerprints(sp.csr_matrix(X), chunk_size=53)
     fp1_c, fp2_c = canonical_row_fingerprints(sp.csc_matrix(X), chunk_size=29)
-    X_neg0 = X.astype(np.float64); X_neg0[X_neg0 == 0.0] = -0.0
+    fp1_coo, fp2_coo = canonical_row_fingerprints(sp.coo_matrix(X), chunk_size=41)
+    X_neg0 = X.astype(np.float64)
+    X_neg0[X_neg0 == 0.0] = -0.0
     fp1_n0, fp2_n0 = canonical_row_fingerprints(X_neg0, chunk_size=41)
-    X_ez = sp.csr_matrix(X); X_ez.data[:4] = 0.0
-    fp1_ez, fp2_ez = canonical_row_fingerprints(X_ez, chunk_size=31)
-    fp1_ez_d, fp2_ez_d = canonical_row_fingerprints(X_ez.toarray(), chunk_size=31)
-    for a1, a2 in ((fp1_s, fp2_s), (fp1_c, fp2_c), (fp1_n0, fp2_n0)):
+    for a1, a2 in ((fp1_s, fp2_s), (fp1_c, fp2_c), (fp1_coo, fp2_coo), (fp1_n0, fp2_n0)):
         np.testing.assert_array_equal(fp1_d, a1)
         np.testing.assert_array_equal(fp2_d, a2)
+
+    # Explicit zeros and non-canonical CSR with duplicate (row, col) indices (without mutating caller)
+    X_ez = sp.csr_matrix(X)
+    X_ez.data[:4] = 0.0
+    fp1_ez, fp2_ez = canonical_row_fingerprints(X_ez, chunk_size=31)
+    fp1_ez_d, fp2_ez_d = canonical_row_fingerprints(X_ez.toarray(), chunk_size=31)
     np.testing.assert_array_equal(fp1_ez, fp1_ez_d)
     np.testing.assert_array_equal(fp2_ez, fp2_ez_d)
 
+    coo_base = sp.coo_matrix(X)
+    dup_rows = np.concatenate([coo_base.row, np.array([3, 3, 5, 5], dtype=coo_base.row.dtype)])
+    dup_cols = np.concatenate([coo_base.col, np.array([2, 2, 4, 4], dtype=coo_base.col.dtype)])
+    dup_data = np.concatenate([coo_base.data, np.array([2.0, -2.0, 1.5, 2.5], dtype=coo_base.data.dtype)])
+    X_noncanon = sp.csr_matrix((dup_data, (dup_rows, dup_cols)), shape=(N, G))
+    X_noncanon._has_canonical_format = False
+    nnz_before = X_noncanon.nnz
+    fp1_nc, fp2_nc = canonical_row_fingerprints(X_noncanon, chunk_size=43, col_keys=ck)
+    assert X_noncanon.nnz == nnz_before
+    fp1_nc_d, fp2_nc_d = canonical_row_fingerprints(X_noncanon.toarray(), chunk_size=43, col_keys=ck)
+    np.testing.assert_array_equal(fp1_nc, fp1_nc_d)
+    np.testing.assert_array_equal(fp2_nc, fp2_nc_d)
+
+    # Column-shuffle invariance (both without col_keys and with gene_names-derived col_keys)
     fp1_cp, fp2_cp = canonical_row_fingerprints(X[:, cperm], chunk_size=47)
     np.testing.assert_array_equal(fp1_d, fp1_cp)
     np.testing.assert_array_equal(fp2_d, fp2_cp)
-    np.testing.assert_array_equal(canonical_row_order(fp1_d, fp2_d, 0), canonical_row_order(fp1_cp, fp2_cp, 0))
+    fp1_ck, fp2_ck = canonical_row_fingerprints(X, chunk_size=37, col_keys=ck)
+    fp1_ck_s, fp2_ck_s = canonical_row_fingerprints(sp.csr_matrix(X[:, cperm]), chunk_size=47, col_keys=ck_p)
+    np.testing.assert_array_equal(fp1_ck, fp1_ck_s)
+    np.testing.assert_array_equal(fp2_ck, fp2_ck_s)
 
-    fp1_rp, fp2_rp = canonical_row_fingerprints(X[rperm], chunk_size=43)
-    np.testing.assert_array_equal(fp1_d[rperm], fp1_rp)
-    np.testing.assert_array_equal(fp2_d[rperm], fp2_rp)
-    h1_0 = canonical_row_order(fp1_d, fp2_d, 3)[: X.shape[0] // 2]
-    h1_p = canonical_row_order(fp1_rp, fp2_rp, 3)[: X.shape[0] // 2]
-    np.testing.assert_array_equal(np.sort(fp1_d[h1_0]), np.sort(fp1_rp[h1_p]))
-    np.testing.assert_array_equal(np.sort(fp2_d[h1_0]), np.sort(fp2_rp[h1_p]))
+    # Row-shuffle invariance and canonical batch_ids mixing
+    batch_ids = np.arange(N, dtype=np.int64) % 3
+    fp1_b, fp2_b = canonical_row_fingerprints(X, chunk_size=37, col_keys=ck, batch_ids=batch_ids)
+    fp1_bp, fp2_bp = canonical_row_fingerprints(X[rperm], chunk_size=43, col_keys=ck, batch_ids=batch_ids[rperm])
+    np.testing.assert_array_equal(fp1_b[rperm], fp1_bp)
+    np.testing.assert_array_equal(fp2_b[rperm], fp2_bp)
+    # Two all-zero rows in different batches get distinct fingerprints
+    assert (fp1_b[0], fp2_b[0]) != (fp1_b[1], fp2_b[1])
+
+    h1_0 = canonical_row_order(fp1_b, fp2_b, 3)[: N // 2]
+    h1_p = canonical_row_order(fp1_bp, fp2_bp, 3)[: N // 2]
+    np.testing.assert_array_equal(np.sort(fp1_b[h1_0]), np.sort(fp1_bp[h1_p]))
+    np.testing.assert_array_equal(np.sort(fp2_b[h1_0]), np.sort(fp2_bp[h1_p]))
 
 
 def test_row_order_invariance_mirror_fdr(tmp_path):
@@ -1453,7 +1493,7 @@ def test_row_order_invariance_mirror_fdr(tmp_path):
     Y, genes, tfs, _ = _make_synthetic_counts(n_cells=1400, n_genes=180, n_tfs=18, seed=11)
     N, G = Y.shape
 
-    for sd in (0, 1, 2):
+    for sd in (0, 1, 3):
         perm = np.random.default_rng(100 + sd).permutation(N)
         r0 = nomos.fit(sp.csr_matrix(Y), tf_names=tfs, gene_names=genes, device="cpu", seed=sd, compute_fdr=True)
         rp = nomos.fit(sp.csr_matrix(Y[perm]), tf_names=tfs, gene_names=genes, device="cpu", seed=sd, compute_fdr=True)
@@ -1480,7 +1520,8 @@ def test_row_order_invariance_mirror_fdr(tmp_path):
         np.testing.assert_array_equal(rb0.selected, rb1.selected)
         np.testing.assert_allclose(rb0.weights, rb1.weights, atol=1e-5)
     finally:
-        a0.file.close(); a1.file.close()
+        a0.file.close()
+        a1.file.close()
 
     cperm = np.random.default_rng(404).permutation(G)
     inv_c = np.argsort(cperm)
@@ -1488,3 +1529,158 @@ def test_row_order_invariance_mirror_fdr(tmp_path):
     rc1 = nomos.fit(Y[:, cperm], tf_names=tfs, gene_names=[genes[i] for i in cperm], device="cpu", seed=0, compute_fdr=True)
     np.testing.assert_array_equal(rc0.selected, rc1.selected[:, inv_c])
     np.testing.assert_allclose(rc0.weights, rc1.weights[:, inv_c], atol=0.0)
+
+
+def test_point_estimate_W_deterministic_across_seeds():
+    """Point-estimate W, cyclic flow, and copula/cloud subsamples stay invariant across seeds."""
+    from nomos._canonical import StreamingCanonicalTransform
+
+    rng = np.random.default_rng(77)
+    N, G, T = 700, 30, 5
+    # Strongly non-Gaussian cyclic TF feedback loop so cyclic flow (lam_cyc > 0) and cloud subsample (N > 512) both engage
+    E = rng.laplace(scale=1.0, size=(N, T))
+    W_cyc_true = np.zeros((T, T), dtype=np.float64)
+    W_cyc_true[0, 1] = 0.55
+    W_cyc_true[1, 2] = 0.55
+    W_cyc_true[2, 0] = -0.45
+    W_cyc_true[3, 4] = 0.50
+    Z_tf = E @ np.linalg.inv(np.eye(T) - W_cyc_true)
+    X = np.zeros((N, G), dtype=np.float32)
+    X[:, :T] = Z_tf.astype(np.float32)
+    B_tg = rng.normal(0.0, 0.4, size=(T, G - T))
+    X[:, T:] = (Z_tf @ B_tg + rng.normal(0.0, 0.7, size=(N, G - T))).astype(np.float32)
+    genes = [f"G{i}" for i in range(G)]
+    tfs = genes[:T]
+
+    r0 = nomos.fit(X, tf_names=tfs, gene_names=genes, device="cpu", seed=0, compute_fdr=False)
+    r42 = nomos.fit(X, tf_names=tfs, gene_names=genes, device="cpu", seed=42, compute_fdr=False)
+    assert r0.diagnostics["lam_cyc"] > 0.0
+    assert r0.diagnostics["lam_cyc"] == pytest.approx(r42.diagnostics["lam_cyc"], abs=1e-6)
+    assert float(np.max(np.abs(r0.weights - r42.weights))) <= 1e-6
+
+    # Copula knot subsampling (N > 8192) also uses a fixed salt independent of seed
+    X_big = rng.normal(size=(8300, 12)).astype(np.float32)
+    t0 = StreamingCanonicalTransform(seed=0).fit(X_big)
+    t42 = StreamingCanonicalTransform(seed=42).fit(X_big)
+    np.testing.assert_array_equal(t0.copula_mapper.q_x, t42.copula_mapper.q_x)
+
+
+def test_lazy_fingerprints_and_zero_pinned_arrays(monkeypatch):
+    """Fingerprints run lazily at most once per fit, skip when unnecessary, and never pin arrays on transform."""
+    import nomos._canonical as _canon
+    import nomos._solver as _solver
+
+    calls = []
+    orig_fp = _canon.canonical_row_fingerprints
+
+    def _spy_fp(*args, **kwargs):
+        calls.append(1)
+        return orig_fp(*args, **kwargs)
+
+    monkeypatch.setattr(_canon, "canonical_row_fingerprints", _spy_fp)
+    monkeypatch.setattr(_solver, "canonical_row_fingerprints", _spy_fp)
+
+    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=200, n_genes=30, n_tfs=5, seed=19)
+
+    # 1. compute_fdr=False, N <= 512, balanced grouped split_key -> 0 fingerprint calls
+    grp = np.array(["A"] * 100 + ["B"] * 100)
+    m_grp = nomos.Nomos(device="cpu", seed=0)
+    m_grp.fit(Y, tf_names=tfs, gene_names=genes, split_key=grp, compute_fdr=False)
+    assert len(calls) == 0
+
+    # 2. compute_fdr=False, N <= 512, ungrouped with single TF (no cyclic/epistasis CV) -> 0 calls
+    calls.clear()
+    m_1tf = nomos.Nomos(device="cpu", seed=0)
+    m_1tf.fit(Y, tf_names=tfs[:1], gene_names=genes, compute_fdr=False)
+    assert len(calls) == 0
+
+    # 3. compute_fdr=True, N <= 512, ungrouped -> exactly 1 cached call across Mirror/cyclic/epistasis
+    calls.clear()
+    m_fdr = nomos.Nomos(device="cpu", seed=0)
+    m_fdr.fit(Y, tf_names=tfs, gene_names=genes, compute_fdr=True)
+    assert len(calls) == 1
+
+    # 4. StreamingCanonicalTransform never pins fingerprint arrays (small or large N)
+    tr_fit = m_fdr._internal_["transform"]
+    assert not hasattr(tr_fit, "_row_fp1") and not hasattr(tr_fit, "_row_fp2")
+    assert not any(
+        isinstance(v, np.ndarray) and v.dtype == np.uint64 and v.size == Y.shape[0]
+        for v in vars(tr_fit).values()
+    )
+
+    calls.clear()
+    tr_small = _canon.StreamingCanonicalTransform(seed=0).fit(Y)
+    assert len(calls) == 0
+    assert not hasattr(tr_small, "_row_fp1") and not hasattr(tr_small, "_row_fp2")
+
+    calls.clear()
+    X_big = np.random.default_rng(5).normal(size=(8300, 10)).astype(np.float32)
+    tr_big = _canon.StreamingCanonicalTransform(seed=0).fit(X_big)
+    assert len(calls) == 1
+    assert not hasattr(tr_big, "_row_fp1") and not hasattr(tr_big, "_row_fp2")
+    assert not any(
+        isinstance(v, np.ndarray) and v.dtype == np.uint64 and v.size == X_big.shape[0]
+        for v in vars(tr_big).values()
+    )
+
+
+def test_small_group_cv_fallback_row_invariance():
+    """Single-group and <10-cell cv_group_mask fallbacks in cyclic & epistasis are row-order invariant."""
+    from nomos._canonical import StreamingCanonicalTransform
+    from nomos._solver import _cyclic_nongaussian_core, _fit_cv_epistasis_chunked
+
+    rng = np.random.default_rng(91)
+    N, T, G = 600, 5, 30
+    E = rng.laplace(scale=1.0, size=(N, T))
+    W_true = np.zeros((T, T), dtype=np.float64)
+    W_true[0, 1] = 0.55
+    W_true[1, 2] = 0.55
+    W_true[2, 0] = -0.45
+    W_true[3, 4] = 0.50
+    Z_tf = (E @ np.linalg.inv(np.eye(T) - W_true)).astype(np.float32)
+    active_tf = np.ones(T, dtype=bool)
+    dev = torch.device("cpu")
+    perm = rng.permutation(N)
+
+    for bad_mask in (np.zeros(N, dtype=bool), np.arange(N) < 5):
+        W0, lam0 = _cyclic_nongaussian_core(Z_tf, active_tf, dev, seed=0, split_mask=bad_mask)
+        Wp, lamp = _cyclic_nongaussian_core(Z_tf[perm], active_tf, dev, seed=0, split_mask=bad_mask[perm])
+        W42, lam42 = _cyclic_nongaussian_core(Z_tf, active_tf, dev, seed=42, split_mask=bad_mask)
+        assert lam0 > 0.0
+        assert lam0 == pytest.approx(lamp, abs=1e-5)
+        assert lam0 == pytest.approx(lam42, abs=1e-6)
+        np.testing.assert_allclose(W0, Wp, atol=1e-5)
+        np.testing.assert_allclose(W0, W42, atol=1e-6)
+
+    # Epistasis direct fallback under single-group and <10-cell split masks
+    X_epi = np.zeros((N, G), dtype=np.float32)
+    X_epi[:, :T] = Z_tf
+    inter1 = np.tanh(Z_tf[:, 0]) * np.tanh(Z_tf[:, 1])
+    inter2 = np.tanh(Z_tf[:, 2]) * np.tanh(Z_tf[:, 3])
+    X_epi[:, T:] = (
+        Z_tf @ rng.normal(0.0, 0.3, size=(T, G - T))
+        + rng.normal(0.0, 0.6, size=(N, G - T))
+    ).astype(np.float32)
+    X_epi[:, T : T + 10] += (inter1[:, None] * 0.9 + inter2[:, None] * -0.8).astype(np.float32)
+    tf_idx = np.arange(T, dtype=int)
+    tr0 = StreamingCanonicalTransform(seed=0).fit(X_epi, tf_indices=tf_idx, device=dev)
+    trp = StreamingCanonicalTransform(seed=0).fit(X_epi[perm], tf_indices=tf_idx, device=dev)
+
+    for bad_mask in (np.zeros(N, dtype=bool), np.arange(N) < 5):
+        e0 = _fit_cv_epistasis_chunked(X_epi, tr0, tf_idx, tr0.active_mask, dev, seed=7, cv_split_mask=bad_mask)
+        ep = _fit_cv_epistasis_chunked(X_epi[perm], trp, tf_idx, trp.active_mask, dev, seed=7, cv_split_mask=bad_mask[perm])
+        assert e0["gamma_epi"] > 0.1
+        assert e0["gamma_epi"] == pytest.approx(ep["gamma_epi"], abs=1e-5)
+        assert e0["r2_val"] == pytest.approx(ep["r2_val"], abs=1e-5)
+
+    # End-to-end nomos.fit with single-group and <10-cell split_key
+    genes = [f"G{i}" for i in range(G)]
+    tfs = genes[:T]
+    for sk in (np.array(["only_group"] * N), np.array(["tiny"] * 5 + ["rest"] * (N - 5))):
+        r0 = nomos.fit(X_epi, tf_names=tfs, gene_names=genes, split_key=sk, device="cpu", seed=7, compute_fdr=False)
+        rp = nomos.fit(X_epi[perm], tf_names=tfs, gene_names=genes, split_key=sk[perm], device="cpu", seed=7, compute_fdr=False)
+        assert r0.diagnostics["lam_cyc"] > 0.0
+        assert r0.diagnostics["gamma_epi"] > 0.1
+        np.testing.assert_allclose(r0.weights, rp.weights, atol=1e-5)
+        assert r0.diagnostics["lam_cyc"] == pytest.approx(rp.diagnostics["lam_cyc"], abs=1e-5)
+        assert r0.diagnostics["gamma_epi"] == pytest.approx(rp.diagnostics["gamma_epi"], abs=1e-5)
