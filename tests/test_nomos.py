@@ -1684,3 +1684,61 @@ def test_small_group_cv_fallback_row_invariance():
         np.testing.assert_allclose(r0.weights, rp.weights, atol=1e-5)
         assert r0.diagnostics["lam_cyc"] == pytest.approx(rp.diagnostics["lam_cyc"], abs=1e-5)
         assert r0.diagnostics["gamma_epi"] == pytest.approx(rp.diagnostics["gamma_epi"], abs=1e-5)
+
+
+def test_batch_key_lava_scale_and_state_parity_across_2048_2049():
+    """Dense (G=2048) and matrix-free (G=2049) batch_key fits share exact standardization and Lava DOF."""
+    from nomos._solver import _lava_from_gram, fit_nomos_core
+
+    rng = np.random.default_rng(42)
+    N, D, T = 200, 50, 8
+    u = rng.standard_normal((N, 2)).astype(np.float32)
+    v = rng.standard_normal((2, 2048)).astype(np.float32) * 0.6
+    X_small = rng.standard_normal((N, 2048)).astype(np.float32) + u @ v
+    X_big = np.concatenate([X_small, np.zeros((N, 1), dtype=np.float32)], axis=1)
+    batches = np.arange(N) % D
+    rng.shuffle(batches)
+    groups = (np.arange(N) % 3).astype(str)
+    tf_idx = np.arange(T, dtype=np.int64)
+
+    r1 = fit_nomos_core(X_small, tf_idx, batch_labels=batches, group_labels=groups, compute_fdr=True, device="cpu", seed=42)
+    r2 = fit_nomos_core(X_big, tf_idx, batch_labels=batches, group_labels=groups, compute_fdr=True, device="cpu", seed=42)
+
+    assert r1["K_conf"] == 2 and r2["K_conf"] == 2
+    np.testing.assert_allclose(r1["W"], r2["W"][:, :2048], atol=1e-4)
+    np.testing.assert_allclose(r1["W_pert"], r2["W_pert"][:, :2048], atol=1e-4)
+    np.testing.assert_allclose(r1["fdr"]["qvalues"], r2["fdr"]["qvalues"][:, :2048], atol=1e-4)
+    for w1_loc, w2_loc in zip(r1["W_local"], r2["W_local"]):
+        np.testing.assert_allclose(w1_loc, w2_loc[:, :2048], atol=1e-4)
+
+    # Direct _lava_from_gram contract: N standardizes diag, n_eff governs rank/skip
+    Z = torch.from_numpy((X_small[:100, :64] - X_small[:100, :64].mean(axis=0, keepdims=True)).astype(np.float64))
+    G_full = Z.T @ Z
+    ntf = np.arange(T, 64, dtype=np.int64)
+    _, _, d_n, _, _, _, _, k_skip = _lava_from_gram(G_full, 100, ntf, tf_idx=tf_idx, n_eff=2)
+    assert k_skip == 0
+    np.testing.assert_allclose(d_n.numpy(), np.full(64, 100.0, dtype=np.float32), atol=1e-4)
+
+
+def test_tiny_dof_batch_strata_parity_across_2048_2049():
+    """Tiny-DOF batch strata (N - D <= 2 < T) stay bounded and match across dense and matrix-free paths."""
+    from nomos._solver import fit_nomos_core
+
+    tf_idx = np.arange(8, dtype=np.int64)
+    for D in (98, 99):
+        rng = np.random.default_rng(42 + D)
+        X_small = rng.standard_normal((100, 2048)).astype(np.float32)
+        X_big = np.concatenate([X_small, np.zeros((100, 1), dtype=np.float32)], axis=1)
+        batches = np.arange(100) % D
+        rng.shuffle(batches)
+
+        r1 = fit_nomos_core(X_small, tf_idx, batch_labels=batches, compute_fdr=True, device="cpu", seed=42)
+        r2 = fit_nomos_core(X_big, tf_idx, batch_labels=batches, compute_fdr=True, device="cpu", seed=42)
+
+        assert np.isfinite(r1["W"]).all() and float(np.max(np.abs(r1["W"]))) < 1.0
+        assert np.isfinite(r2["W"]).all() and float(np.max(np.abs(r2["W"]))) < 1.0
+        assert np.isfinite(r1["W_pert"]).all() and float(np.max(np.abs(r1["W_pert"]))) > 0.05
+        assert np.isfinite(r2["W_pert"]).all() and float(np.max(np.abs(r2["W_pert"]))) > 0.05
+        np.testing.assert_allclose(r1["W"], r2["W"][:, :2048], atol=1e-4)
+        np.testing.assert_allclose(r1["W_pert"], r2["W_pert"][:, :2048], atol=1e-4)
+        np.testing.assert_allclose(r1["fdr"]["qvalues"], r2["fdr"]["qvalues"][:, :2048], atol=1e-4)
