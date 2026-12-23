@@ -1707,7 +1707,11 @@ def test_batch_key_lava_scale_and_state_parity_across_2048_2049():
     assert r1["K_conf"] == 2 and r2["K_conf"] == 2
     np.testing.assert_allclose(r1["W"], r2["W"][:, :2048], atol=1e-4)
     np.testing.assert_allclose(r1["W_pert"], r2["W_pert"][:, :2048], atol=1e-4)
-    np.testing.assert_allclose(r1["fdr"]["qvalues"], r2["fdr"]["qvalues"][:, :2048], atol=1e-4)
+    np.testing.assert_allclose(r1["fdr"]["mirror"], r2["fdr"]["mirror"][:, :2048], atol=1e-4)
+    # qvalues is an empirical step ratio over ~4k mirror stats, so 1-ULP
+    # float32 SIMD differences near q ~ 0.98 can cross one rank (~2e-4 step).
+    np.testing.assert_allclose(r1["fdr"]["qvalues"], r2["fdr"]["qvalues"][:, :2048], atol=2e-3)
+    assert np.array_equal(r1["fdr"]["selected"], r2["fdr"]["selected"][:, :2048])
     for w1_loc, w2_loc in zip(r1["W_local"], r2["W_local"]):
         np.testing.assert_allclose(w1_loc, w2_loc[:, :2048], atol=1e-4)
 
@@ -1741,4 +1745,6 @@ def test_tiny_dof_batch_strata_parity_across_2048_2049():
         assert np.isfinite(r2["W_pert"]).all() and float(np.max(np.abs(r2["W_pert"]))) > 0.05
         np.testing.assert_allclose(r1["W"], r2["W"][:, :2048], atol=1e-4)
         np.testing.assert_allclose(r1["W_pert"], r2["W_pert"][:, :2048], atol=1e-4)
+        np.testing.assert_allclose(r1["fdr"]["mirror"], r2["fdr"]["mirror"][:, :2048], atol=1e-4)
         np.testing.assert_allclose(r1["fdr"]["qvalues"], r2["fdr"]["qvalues"][:, :2048], atol=1e-4)
+        assert np.array_equal(r1["fdr"]["selected"], r2["fdr"]["selected"][:, :2048])
