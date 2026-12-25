@@ -1,1686 +1,1917 @@
+"""Comprehensive regression, adversarial null, invariance, and API contract suite for nomos v2.2.0."""
+from __future__ import annotations
+
+import os
+import tempfile
 import warnings
-"""Comprehensive pytest suite for nomos (CPU + CUDA, edge cases, regression suite, streaming, e-BH)."""
+
+import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
-import torch
-import anndata as ad
 
-import nomos
+from nomos import Nomos, fit
 
 
-def _make_synthetic_counts(n_cells=600, n_genes=40, n_tfs=6, seed=0):
+def _make_linear_scm(n: int = 500, g: int = 20, seed: int = 42):
     rng = np.random.default_rng(seed)
-    B = np.zeros((n_genes, n_tfs))
-    for t in range(n_tfs):
-        tgts = rng.choice(np.arange(n_tfs, n_genes), size=5, replace=False)
-        B[tgts, t] = rng.choice([-1.0, 1.0], size=5) * 0.9
-    H = rng.normal(0, 1, size=(n_cells, 2))
-    Lam = rng.normal(0, 0.7, size=(n_genes, 2))
-    Zt = (rng.gamma(1.4, 1.0, size=(n_cells, n_tfs)) - 1.4) / np.sqrt(1.4) + H @ Lam[:n_tfs].T
-    Zn = Zt @ B[n_tfs:].T + H @ Lam[n_tfs:].T + 0.5 * rng.normal(size=(n_cells, n_genes - n_tfs))
-    Z = np.concatenate([Zt, Zn], axis=1)
-    lib = np.exp(0.3 * H[:, 0] + rng.normal(0, 0.2, size=n_cells))
-    Y = rng.poisson(lib[:, None] * np.exp(np.clip(0.5 * Z - 0.5, -5, 4))).astype(np.float32)
-    genes = [f"TF{i}" if i < n_tfs else f"G{i}" for i in range(n_genes)]
-    true_edges = {(t, g) for g in range(n_tfs, n_genes) for t in range(n_tfs) if abs(B[g, t]) > 1e-6}
-    return Y, genes, genes[:n_tfs], true_edges
+    tf0 = rng.normal(size=n)
+    tf1 = 0.9 * tf0 + 0.4 * rng.normal(size=n)
+    y_pos = 0.8 * tf0 + 0.4 * rng.normal(size=n)
+    y_neg = -1.5 * tf0 + 0.3 * rng.normal(size=n)
+    # Incoherent FFL: TF0 -> TF1 (+0.9), TF1 -> Y_FFL (+1.2), TF0 -> Y_FFL (-0.5)
+    y_ffl = 1.2 * tf1 - 0.5 * tf0 + 0.25 * rng.normal(size=n)
+    rest = rng.normal(size=(n, g - 5))
+    X = np.column_stack([tf0, tf1, y_pos, y_neg, y_ffl, rest])
+    genes = ["TF0", "TF1", "Y_POS", "Y_NEG", "Y_FFL"] + [f"G{i}" for i in range(g - 5)]
+    return X, genes
 
 
-@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
-def test_counts_anndata_and_determinism(device):
-    Y, genes, tfs, true_edges = _make_synthetic_counts(seed=7)
-    adata = ad.AnnData(X=sp.csr_matrix(Y))
-    adata.var_names = genes
+# --- Core mathematical invariance & symmetry ---
 
-    m1 = nomos.Nomos(device=device, seed=123)
-    r1 = m1.fit(adata, tf_names=tfs, compute_fdr=True)
-    m2 = nomos.Nomos(device=device, seed=123)
-    r2 = m2.fit(adata, tf_names=tfs, compute_fdr=True)
-
-    assert r1.weights.shape == (len(tfs), len(genes))
-    assert np.allclose(r1.weights, r2.weights, atol=1e-4)
-    assert r1.diagnostics["kappa_shot"] > 0.9
-    assert r1.diagnostics["K_conf"] >= 1
-    assert r1.qvalues is not None and r1.evalues is not None
-
-    df = r1.regulons(fdr=None, top_k=len(true_edges))
-    g2i = {g: i for i, g in enumerate(genes)}
-    hits = sum(1 for u, v in zip(df["tf"], df["target"]) if (g2i[u], g2i[v]) in true_edges)
-    density = len(true_edges) / (len(tfs) * (len(genes) - 1))
-    epr = (hits / len(true_edges)) / density
-    assert epr > 3.0, f"Expected EPR > 3.0, got {epr:.2f}"
-
-    shift = m1.simulate_perturbation({"TF0": 2.0})
-    assert isinstance(shift, pd.Series) and len(shift) == len(genes)
-    assert np.isfinite(shift.values).all()
-    assert abs(shift["TF0"] - 2.0) < 1e-4
-
-    act = m1.cell_activity(adata)
-    assert act.shape == (Y.shape[0], len(tfs))
-    r1.to_anndata(adata)
-    assert "nomos" in adata.uns
-
-
-def test_silent_unexpressed_tf_zero_weights_and_safe_perturbation():
-    """Regression test: all-zero count TF must have exact 0 weights and never explode perturbation shifts."""
-    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=600, n_genes=40, n_tfs=6, seed=11)
-    # Append an all-zero unexpressed regulator column
-    Y_aug = np.column_stack([np.zeros(Y.shape[0], dtype=np.float32), Y])
-    genes_aug = ["SILENT_TF"] + genes
-    tfs_aug = ["SILENT_TF"] + tfs
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    m = nomos.Nomos(device=dev, seed=42)
-    res = m.fit(Y_aug, tf_names=tfs_aug, gene_names=genes_aug, compute_fdr=True)
-    assert float(np.max(np.abs(res.weights[0, :]))) == 0.0
-    assert float(np.max(np.abs(res.weights[:, 0]))) == 0.0
-    assert int(res.selected[0, :].sum()) == 0
-    shift = m.simulate_perturbation({"SILENT_TF": 1.0, "TF0": 1.0})
-    assert np.isfinite(shift.values).all()
-    assert float(np.max(np.abs(shift.values))) < 10.0
-
-
-def test_epistasis_gate_rejects_pure_null():
-    """Regression test: leak-free 2-fold CV epistasis gate must return R_epi == 0 on pure IID noise."""
+def test_exact_duplicate_parent_and_permutation_symmetry():
     rng = np.random.default_rng(123)
-    X_noise = rng.normal(0, 1, size=(600, 80)).astype(np.float32)
-    res = nomos.Nomos(device="cpu", seed=42).fit(X_noise, tf_names=list(range(20)), compute_fdr=False)
-    assert res.diagnostics["R_epi"] == 0
+    n = 300
+    tf0 = rng.normal(size=n)
+    children = tf0[:, None] * np.linspace(0.5, 1.5, 11)[None, :] + 0.4 * rng.normal(size=(n, 11))
+    noise = rng.normal(size=(n, 12))
+    X = np.column_stack([tf0, tf0.copy(), children, noise])
+    X_orig = X.copy()
+    genes = ["TF_A", "TF_B"] + [f"C{i}" for i in range(11)] + [f"N{i}" for i in range(12)]
+    tfs = ["TF_A", "TF_B"]
+
+    r0 = Nomos(device="cpu").fit(X, tf_names=tfs, gene_names=genes, compute_fdr=True)
+    # Verify caller's NumPy input array is never mutated in-place
+    assert np.array_equal(X, X_orig)
+    assert float(np.max(np.abs(r0.weights[0, 2:] - r0.weights[1, 2:]))) < 1e-12
+
+    rperm = rng.permutation(n)
+    r_row = Nomos(device="cpu").fit(X[rperm], tf_names=tfs, gene_names=genes, compute_fdr=True)
+    assert float(np.max(np.abs(r0.weights - r_row.weights))) < 1e-12
+    assert int(np.sum(r0.selected != r_row.selected)) == 0
+
+    cperm = rng.permutation(X.shape[1])
+    inv_c = np.argsort(cperm)
+    r_col = Nomos(device="cpu").fit(X[:, cperm], tf_names=tfs, gene_names=[genes[i] for i in cperm], compute_fdr=True)
+    assert float(np.max(np.abs(r0.weights - r_col.weights[:, inv_c]))) < 1e-12
+    assert int(np.sum(r0.selected != r_col.selected[:, inv_c])) == 0
 
 
-def test_tf_to_tf_leave_self_out_gcv_not_inflated_on_null():
-    """Regression test: leave-self-out GCV alpha must not inflate TF->TF weights vs TF->non-TF on null noise."""
+def test_deterministic_5seed_with_nonzero_calls_and_rng_isolation():
+    rng = np.random.default_rng(55)
+    n = 800
+    tf0 = rng.poisson(12.0, size=n).astype(np.float64)
+    tgts = np.column_stack([rng.poisson(np.maximum(0.5, 2.0 + 0.9 * tf0)) for _ in range(6)]).astype(np.float64)
+    bg = rng.poisson(10.0, size=(n, 30)).astype(np.float64)
+    X = np.column_stack([tf0, tgts, bg])
+
+    np.random.seed(999)
+    state_before = np.random.get_state()[1].copy()
+    runs = [Nomos(device="cpu", seed=sd).fit(X, tf_names=[0, 7, 8], compute_fdr=True) for sd in (0, 1, 2, 7, 42)]
+    assert np.array_equal(np.random.get_state()[1], state_before)
+
+    base = runs[0]
+    assert int(base.selected[0, 1:7].sum()) >= 5
+    for r in runs[1:]:
+        assert float(np.max(np.abs(r.weights - base.weights))) == 0.0
+        assert int(np.sum(r.selected != base.selected)) == 0
+
+
+def test_positive_scale_invariance():
+    rng = np.random.default_rng(31)
+    X = rng.poisson(8.0, size=(300, 25)).astype(np.float64)
+    X[:, 2] += X[:, 0]
+    r1 = Nomos(device="cpu").fit(X, tf_names=[0, 1], compute_fdr=True)
+    r2 = Nomos(device="cpu").fit(X * 17.5, tf_names=[0, 1], compute_fdr=True)
+    assert float(np.max(np.abs(r1.weights - r2.weights))) < 1e-11
+    assert int(np.sum(r1.selected != r2.selected)) == 0
+
+
+# --- Adversarial null & edge-case regression tests ---
+
+def test_collider_saturated_nb_and_burst_nulls():
+    # 1. Detected-stratum Berkson collider null: 45 dense Poisson(20) + 1 sparse TF + 1 sparse target
+    for sd in range(5):
+        rng = np.random.default_rng(sd)
+        X = np.column_stack([rng.poisson(20.0, size=(1500, 45)), rng.poisson(0.2, size=(1500, 2))]).astype(np.float64)
+        res = Nomos(device="cpu").fit(X, tf_names=[45], compute_fdr=True)
+        assert int(res.selected.sum()) == 0
+        assert float(res.evalues.mean()) <= 1.0
+
+    # 2. Saturated-detected NB depth ramp (raw integer & +1e-6 pseudocount)
+    rng = np.random.default_rng(42)
+    for eps in (0.0, 1e-6):
+        N, G = 2000, 40
+        L = np.geomspace(1000, 20000, N)
+        p = rng.dirichlet(np.ones(G))
+        mu = L[:, None] * p[None, :]
+        X = rng.poisson(rng.gamma(2.0, mu / 2.0)).astype(np.float64) + eps
+        res = Nomos(device="cpu").fit(X, tf_names=[0], compute_fdr=True)
+        assert int(res.selected.sum()) == 0
+        assert float(res.evalues.mean()) <= 1.0
+
+    # 3. Constant TF + 1000x bursting gene
+    X_bb = rng.poisson(10.0, size=(1200, 70)).astype(np.float64)
+    X_bb[:, 0] = 5.0
+    X_bb[:200, 69] = 10000.0
+    res_bb = Nomos(device="cpu").fit(X_bb, tf_names=[0, 1, 2], compute_fdr=True)
+    assert float(np.max(np.abs(res_bb.weights[0]))) == 0.0
+    assert int(res_bb.selected.sum()) == 0
+
+    # 4. Near-equal-depth 2000+-1 & unlogged normalize_total
+    p_dom = np.full(50, 0.5 / 49)
+    p_dom[0] = 0.5
+    X_jit = np.vstack([rng.multinomial(2000 + int(rng.integers(-1, 2)), p_dom) for _ in range(1000)]).astype(np.float64)
+    res_jit = Nomos(device="cpu").fit(X_jit, tf_names=list(range(8)), compute_fdr=True)
+    assert int(res_jit.selected.sum()) == 0
+    X_nt = 1e4 * X_jit / np.maximum(X_jit.sum(axis=1, keepdims=True), 1.0)
+    res_nt = Nomos(device="cpu").fit(X_nt, tf_names=list(range(8)), compute_fdr=True)
+    assert int(res_nt.selected.sum()) == 0
+
+
+def test_bystander_compositional_closure_and_duplicate_tf_symmetry():
+    # Identical duplicate regulators must yield symmetric target weights and finite outputs with zero hard-veto cliffs
     rng = np.random.default_rng(77)
-    X_noise = rng.normal(0, 1, size=(500, 60)).astype(np.float32)
-    res = nomos.Nomos(device="cpu", seed=42).fit(X_noise, tf_names=list(range(15)), compute_fdr=False)
-    W_tt = res.weights[:, :15]
-    W_tn = res.weights[:, 15:]
-    mean_tt = float(np.mean(np.abs(W_tt[W_tt != 0]))) if np.any(W_tt != 0) else 0.0
-    mean_tn = float(np.mean(np.abs(W_tn)))
-    assert mean_tt < 3.0 * max(mean_tn, 1e-6), f"TF->TF weights inflated: {mean_tt:.4f} vs {mean_tn:.4f}"
+    n = 1500
+    tf0 = rng.poisson(10.0, size=n).astype(np.float64)
+    tgts = np.column_stack([rng.poisson(np.maximum(0.5, 2.0 + 0.8 * tf0)) for _ in range(6)]).astype(np.float64)
+    rest = rng.poisson(10.0, size=(n, 30)).astype(np.float64)
+    X_dup = np.column_stack([tf0, tf0.copy(), tgts, rest])
+    r_dup = Nomos(device="cpu").fit(X_dup, tf_names=[0, 1], compute_fdr=True)
+    assert np.isfinite(r_dup.weights).all() and np.isfinite(r_dup.evalues).all()
+    assert float(np.max(np.abs(r_dup.weights[0, 2:] - r_dup.weights[1, 2:]))) < 1e-12
+
+    # Active module holding 20%-50% of total counts must NOT call independent bystanders
+    for share, depth_sd in [(0.20, 0.0), (0.50, 0.0), (0.20, 0.4)]:
+        rng_b = np.random.default_rng(101)
+        n_b = 3000
+        L = np.exp(rng_b.normal(0.0, depth_sd, size=n_b)) if depth_sd > 0 else np.ones(n_b)
+        z_act = rng_b.normal(0.0, 1.0, size=n_b)
+        mod_scale = 200.0 * share / 9.0
+        bg_scale = 200.0 * (1.0 - share) / 67.0
+        tf_act = rng_b.poisson(L * mod_scale * np.exp(0.6 * z_act))
+        tgts_b = np.column_stack([rng_b.poisson(L * mod_scale * np.exp(0.6 * z_act)) for _ in range(8)])
+        other_tfs = rng_b.poisson(L[:, None] * bg_scale, size=(n_b, 7))
+        bystanders = rng_b.poisson(L[:, None] * bg_scale, size=(n_b, 60))
+        X_b = np.column_stack([tf_act, other_tfs, tgts_b, bystanders]).astype(np.float64)
+        r_b = Nomos(device="cpu").fit(X_b, tf_names=list(range(8)), compute_fdr=True)
+        if share <= 0.25:
+            assert int(r_b.selected[0, 8:16].sum()) >= 6
+        assert int(r_b.selected[:, 16:].sum()) == 0
+        assert float(r_b.evalues[:, 16:].mean()) <= 1.0
 
 
-def test_weighted_ebh_evalue_validity_on_null():
-    """Regression test: Ren-Barber Mirror e-values + Wang-Ramdas weighted e-BH obey E[e] <= 1 on null."""
-    rng = np.random.default_rng(99)
-    X_null = rng.normal(0, 1, size=(1000, 30)).astype(np.float32)
-    prior = np.zeros((6, 30), dtype=np.float32)
-    prior[0, :] = 100.0  # extreme sharp prior
-    res = nomos.Nomos(device="cpu", seed=42).fit(X_null, tf_names=list(range(6)), prior=prior, compute_fdr=True, fdr_alpha=0.05)
-    assert float(np.mean(res.evalues)) <= 1.0 + 1e-6
+def test_compositional_dominant_gene_and_tf_shuffled_skewed_nulls():
+    rng = np.random.default_rng(88)
+    n, g = 800, 40
+    L = np.exp(rng.normal(6.5, 0.7, size=n))
+    p = rng.dirichlet(np.full(g, 0.3))
+    p[:3] = 0.20
+    p /= p.sum()
+    X = rng.poisson(L[:, None] * p[None, :]).astype(np.float64)
+    r_dom = Nomos(device="cpu").fit(X, tf_names=list(range(6)), compute_fdr=True)
+    assert int(r_dom.selected.sum()) == 0
+
+    # Shuffled TFs on skewed Gamma-Poisson counts
+    X_shuf = X.copy()
+    for j in range(6):
+        X_shuf[:, j] = rng.permutation(X_shuf[:, j])
+    r_shuf = Nomos(device="cpu").fit(X_shuf, tf_names=list(range(6)), compute_fdr=True)
+    assert int(r_shuf.selected.sum()) == 0
+
+
+def test_exposure_link_recovers_norm_log1p_and_binary_tie():
+    rng = np.random.default_rng(7)
+    L = rng.uniform(500, 5000, size=600)
+    p = rng.dirichlet(np.full(80, 0.3))
+    Y = rng.poisson(L[:, None] * p[None, :]).astype(np.float64)
+    Y[Y.sum(axis=1) == 0, 0] = 1.0
+    X_nl = np.log1p(1e4 * Y / Y.sum(axis=1, keepdims=True))
+    res = Nomos(device="cpu").fit(X_nl, tf_names=list(range(5)), compute_fdr=False)
+    assert abs(res.diagnostics["c_link"] - float(X_nl.max())) < 1e-2
+
+    # Equal-depth binary matrix returns exact 0.0 (no 1-ULP tie noise)
+    X_bin = np.zeros((400, 40), dtype=np.float64)
+    for i in range(400):
+        X_bin[i, rng.choice(40, size=10, replace=False)] = 1.0
+    res_b = Nomos(device="cpu").fit(X_bin, tf_names=list(range(5)), compute_fdr=False)
+    assert res_b.diagnostics["c_link"] == 0.0
+
+
+def test_perturbation_fusion_comprehensive():
+    rng = np.random.default_rng(11)
+    n_ctl, n_trt, g = 400, 120, 25
+    base_ctl = rng.poisson(20.0, size=(n_ctl, g)).astype(np.float64)
+    base_ctl[:, 1] = np.maximum(0.0, base_ctl[:, 1] + np.round(0.8 * (base_ctl[:, 0] - 20.0)))
+    base_trt = rng.poisson(20.0, size=(n_trt, g)).astype(np.float64)
+    base_trt[:, 0] = rng.poisson(4.0, size=n_trt).astype(np.float64)
+    base_trt[:, 1] = rng.poisson(6.0, size=n_trt).astype(np.float64)
+    X_raw = np.vstack([base_ctl, base_trt])
+    X_nl = np.log1p(1e4 * X_raw / np.maximum(X_raw.sum(axis=1, keepdims=True), 1.0))
+    cond = np.array(["ctl"] * n_ctl + ["G0"] * n_trt)
+    genes = [f"G{i}" for i in range(g)]
+
+    r_raw = Nomos(device="cpu").fit(X_raw, tf_names=["G0", "G2"], gene_names=genes, perturbation_key=cond, control_label="ctl", fdr_alpha=0.05)
+    r_raw_a = Nomos(device="cpu").fit(X_raw, tf_names=["G0", "G2"], gene_names=genes, perturbation_key=cond, control_label="ctl", fdr_alpha=0.20)
+    r_nl = Nomos(device="cpu").fit(X_nl, tf_names=["G0", "G2"], gene_names=genes, perturbation_key=cond, control_label="ctl", fdr_alpha=0.05)
+
+    assert abs(r_raw.weights[0, 1]) > abs(r_raw.weights[1, 1]) * 3.0
+    assert abs(r_nl.weights[0, 1]) > abs(r_nl.weights[1, 1]) * 3.0
+    assert float(np.max(np.abs(r_raw.weights - r_raw_a.weights))) == 0.0
+
+    # Compositional closure null: shifting TF0 alone must NOT call bystanders
+    n_c = 300
+    ctl_cl = rng.poisson(10.0, size=(n_c, 20)).astype(np.float64)
+    trt_cl = rng.poisson(10.0, size=(n_c, 20)).astype(np.float64)
+    trt_cl[:, 0] = rng.poisson(200.0, size=n_c).astype(np.float64)
+    x_cl = np.r_[ctl_cl, trt_cl]
+    grp = np.array(["ctl"] * n_c + ["G0"] * n_c)
+    r_cl = Nomos(device="cpu").fit(x_cl, tf_names=["G0"], perturbation_key=grp, control_label="ctl")
+    assert int(r_cl.selected[0, 1:].sum()) == 0
+
+    # Near-zero denominator null: tiny noise perturbation must not explode
+    c2 = rng.normal(0.0, 1e-4, size=(n_c, 20))
+    t2 = rng.normal(0.0, 1e-4, size=(n_c, 20))
+    r_nz = Nomos(device="cpu").fit(np.r_[c2, t2], tf_names=["G0"], perturbation_key=grp, control_label="ctl")
+    assert int(r_nz.selected.sum()) == 0
+
+    # Batch-stratified perturbation with None/NaN missing perturbation labels & small 3-cell batch safety
+    cond_miss = np.array(["ctl"] * 200 + ["G0"] * 40 + [None] * 20, dtype=object)
+    batches = np.array(["b0"] * 100 + ["b1"] * 100 + ["b0"] * 20 + ["b1"] * 20 + ["b0"] * 20, dtype=object)
+    X_mb = rng.poisson(15.0, size=(260, 15)).astype(np.float64)
+    r_mb = Nomos(device="cpu").fit(X_mb, tf_names=["G0", "G1"], batch_key=batches, perturbation_key=cond_miss, control_label="ctl")
+    assert np.all(np.isfinite(r_mb.weights))
+    assert int(r_mb.selected.sum()) == 0
+
+
+def test_unsigned_prior_and_dataframe_alignment():
+    X, genes = _make_linear_scm(n=500, g=20, seed=42)
+    prior = np.ones((2, 20), dtype=np.float64)
+    prior[0, 3] = 5.0  # Strong unsigned positive prior on repressor edge TF0 -> Y_NEG
+    r_no = Nomos(device="cpu").fit(X, tf_names=["TF0", "TF1"], gene_names=genes, compute_fdr=True)
+    r_pr = Nomos(device="cpu").fit(X, tf_names=["TF0", "TF1"], gene_names=genes, prior=prior, compute_fdr=True)
+
+    assert r_no.weights[0, 3] < 0.0
+    assert r_pr.weights[0, 3] < 0.0  # Negative repressor sign preserved!
+    assert abs(r_pr.weights[0, 3]) > abs(r_no.weights[0, 3])
+
+    # DataFrame prior with permuted columns aligns cleanly by gene name
+    df_prior = pd.DataFrame(prior, index=["TF0", "TF1"], columns=genes).iloc[:, ::-1]
+    r_df = Nomos(device="cpu").fit(X, tf_names=["TF0", "TF1"], gene_names=genes, prior=df_prior, compute_fdr=True)
+    assert float(np.max(np.abs(r_df.weights - r_pr.weights))) < 1e-12
+
+    # Non-finite prior raises ValueError
+    bad_prior = prior.copy()
+    bad_prior[0, 1] = np.nan
+    with pytest.raises(ValueError):
+        Nomos(device="cpu").fit(X, tf_names=["TF0", "TF1"], gene_names=genes, prior=bad_prior)
+
+    # All-zero input with non-zero prior never fabricates edges
+    r_zero = Nomos(device="cpu").fit(np.zeros((50, 20)), tf_names=["TF0", "TF1"], gene_names=genes, prior=prior, compute_fdr=False)
+    assert float(np.max(np.abs(r_zero.weights))) == 0.0
+
+
+# --- Public API, AnnData, sparse, backed='r', groupby, prior_mask, & v2.1.3 edge cases ---
+
+def test_zero_column_invariance_ffl_sign_and_calibrated_perturbation():
+    X, genes = _make_linear_scm(n=500, g=20, seed=42)
+    r0 = Nomos(device="cpu").fit(X, tf_names=["TF0", "TF1"], gene_names=genes, compute_fdr=False)
+    X_pad = np.hstack([X, np.zeros((X.shape[0], 100))])
+    genes_pad = genes + [f"Z{i}" for i in range(100)]
+    r_pad = Nomos(device="cpu").fit(X_pad, tf_names=["TF0", "TF1"], gene_names=genes_pad, compute_fdr=False)
+    assert float(np.max(np.abs(r0.weights - r_pad.weights[:, :20]))) < 1e-12
+
+    # Direct partial slope B_reg[TF0, Y_FFL] < 0 AND calibrated simulate_perturbation
+    m = Nomos(device="cpu")
+    m.fit(X, tf_names=["TF0", "TF1"], gene_names=genes, compute_fdr=False)
+    assert m._beta_std_[0, 4] < 0.0
+    delta = m.simulate_perturbation({"TF0": 1.0})
+    assert 0.35 < float(delta["Y_POS"]) < 1.25
+    assert -2.2 < float(delta["Y_NEG"]) < -0.7
+    # n_steps iterative path matches finite values
+    d_step = m.simulate_perturbation({"TF0": 1.0}, n_steps=3, as_series=False)
+    assert d_step.shape == (20,) and np.all(np.isfinite(d_step))
+
+
+def test_anndata_sparse_backed_groupby_prior_mask_and_cell_activity():
+    X, genes = _make_linear_scm(n=400, g=20, seed=42)
+    obs = pd.DataFrame({
+        "batch": [None if i == 0 else f"b{i % 2}" for i in range(400)],
+        "split": [f"s{i % 3}" for i in range(400)],
+        "cell_type": ["A"] * 200 + ["B"] * 200,
+        "pt": np.linspace(0.0, 1.0, 400),
+    })
+    adata_csr = ad.AnnData(X=sp.csr_matrix(X), obs=obs, var=pd.DataFrame(index=genes))
+    adata_csc = ad.AnnData(X=sp.csc_matrix(X), obs=obs, var=pd.DataFrame(index=genes))
+
+    # Validation of missing keys
+    with pytest.raises(KeyError):
+        Nomos(device="cpu").fit(adata_csr, tf_names=["TF0", "TF1"], pseudotime="NONEXISTENT")
+    with pytest.raises(KeyError):
+        Nomos(device="cpu").fit(adata_csr, tf_names=["TF0", "TF1"], split_key="NONEXISTENT")
+
+    # prior_mask enforced both globally and inside groupby states
+    pmask = np.ones((2, 20), dtype=bool)
+    pmask[0, 2] = False
+    m = Nomos(device="cpu")
+    with pytest.warns(UserWarning):
+        r_csr = m.fit(
+            adata_csr,
+            tf_names=["TF0", "TF1", "TF0"],  # duplicate TF deduplication
+            batch_key="batch",
+            split_key="split",
+            groupby="cell_type",
+            pseudotime="pt",
+            prior_mask=pmask,
+            compute_fdr=True,
+        )
+    assert r_csr.tf_names == ["TF0", "TF1"]
+    assert r_csr.weights[0, 2] == 0.0
+    assert r_csr.state_names == ["A", "B"]
+    assert float(r_csr.cell_state_regulons("A").loc["TF0", "Y_POS"]) == 0.0
+    assert set(np.unique(m.assign_states(adata_csr))).issubset({"A", "B"})
+    df_reg = r_csr.regulons(top_k=10)
+    assert len(df_reg) <= 10 and {"tf", "target", "weight"}.issubset(df_reg.columns)
+
+    # CSC matches CSR exactly
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        r_csc = Nomos(device="cpu").fit(adata_csc, tf_names=["TF0", "TF1"], batch_key="batch", split_key="split", prior_mask=pmask, compute_fdr=False)
+    assert float(np.max(np.abs(r_csr.weights - r_csc.weights))) < 1e-12
+
+    # backed='r' AnnData matches dense in-memory
+    r_dense = Nomos(device="cpu").fit(X, tf_names=["TF0", "TF1"], gene_names=genes, compute_fdr=False)
+    with tempfile.TemporaryDirectory() as td:
+        h5 = os.path.join(td, "test.h5ad")
+        adata_csr.write_h5ad(h5)
+        backed = ad.read_h5ad(h5, backed="r")
+        try:
+            r_bk = Nomos(device="cpu").fit(backed, tf_names=["TF0", "TF1"], compute_fdr=False)
+            assert float(np.max(np.abs(r_bk.weights - r_dense.weights))) < 1e-12
+        finally:
+            backed.file.close()
+
+    # cell_activity aligns permuted gene names AND agrees across raw vs log1p(CP10K)
+    act_a = m.cell_activity(adata_csr)
+    act_rev = m.cell_activity(adata_csr[:, ::-1])
+    assert float(np.max(np.abs(act_a.values - act_rev.values))) < 1e-12
+
+    rng2 = np.random.default_rng(19)
+    L = rng2.uniform(800, 4000, size=300)
+    p = rng2.dirichlet(np.full(30, 0.4))
+    p[:4] = 0.04
+    p /= p.sum()
+    Y_cnt = rng2.poisson(L[:, None] * p[None, :]).astype(np.float64)
+    # Plant clear regulatory structure so activity vectors are non-degenerate
+    for k in range(4):
+        Y_cnt[:, 4 + 2 * k] += rng2.poisson(0.8 * Y_cnt[:, k])
+        Y_cnt[:, 5 + 2 * k] += rng2.poisson(0.6 * Y_cnt[:, k])
+    Y_cnt[Y_cnt.sum(1) == 0, 0] = 1.0
+    Y_nl = np.log1p(1e4 * Y_cnt / Y_cnt.sum(1, keepdims=True))
+    m_nl = Nomos(device="cpu")
+    r_nl = m_nl.fit(Y_nl, tf_names=list(range(4)), compute_fdr=False)
+    assert abs(r_nl.diagnostics["c_link"] - float(Y_nl.max())) < 1e-2
+    act_nl = m_nl.cell_activity(Y_nl).values
+    # Exact linked-rate log1p(g_act * rates) projection of underlying raw counts under the same fitted weights
+    rates_raw = Y_cnt / np.maximum(Y_cnt.sum(axis=1, keepdims=True), 1.0)
+    z_raw = np.log1p(float(Y_cnt.shape[1]) * rates_raw)
+    w_unit = r_nl.weights / np.maximum(np.linalg.norm(r_nl.weights, axis=1, keepdims=True), 1e-12)
+    act_exact = z_raw @ w_unit.T
+    corrs = [float(np.corrcoef(act_nl[:, k], act_exact[:, k])[0, 1]) for k in range(4)]
+    assert min(corrs) > 0.9999
+
+
+def test_v213_edge_cases_empty_tiny_dof_and_silent_tf():
+    # Empty (0, G) and (N, 0) return clean float64 results with UserWarning and safe simulate_perturbation
+    for shape in ((0, 10), (20, 0)):
+        m = Nomos(device="cpu")
+        with pytest.warns(UserWarning):
+            r = m.fit(np.zeros(shape), compute_fdr=True)
+        assert r.weights.dtype == np.float64
+        assert m.simulate_perturbation({}).shape == (shape[1],)
+
+    # Silent (all-zero) TF has exact zero weights and safe perturbation
+    rng = np.random.default_rng(9)
+    X = rng.poisson(5.0, size=(200, 15)).astype(np.float64)
+    X[:, 0] = 0.0
+    m_s = Nomos(device="cpu")
+    r_s = m_s.fit(X, tf_names=[0, 1], compute_fdr=True)
+    assert float(np.max(np.abs(r_s.weights[0]))) == 0.0
+    assert float(np.max(np.abs(m_s.simulate_perturbation({"G0": 2.0}).values[1:]))) == 0.0
+
+    # Tiny-DOF batch strata (N - D <= 2) stay strictly finite & bounded
+    X_td = rng.normal(size=(12, 10))
+    batches_td = np.array([f"b{i}" for i in range(10)] + ["b0", "b1"])
+    r_td = Nomos(device="cpu").fit(X_td, tf_names=[0, 1], batch_key=batches_td, compute_fdr=True)
+    assert np.all(np.isfinite(r_td.weights))
+    assert float(np.max(np.abs(r_td.weights))) < 10.0
+
+    # Degenerate constant & rank-1 matrices stay finite with 0 FDR calls
+    r_const = Nomos(device="cpu").fit(np.full((40, 10), 3.0), tf_names=[0, 1], compute_fdr=True)
+    assert float(np.max(np.abs(r_const.weights))) == 0.0 and int(r_const.selected.sum()) == 0
+    v = rng.normal(size=(50, 1))
+    r_r1 = Nomos(device="cpu").fit(v @ np.ones((1, 10)), tf_names=[0, 1], compute_fdr=True)
+    assert np.all(np.isfinite(r_r1.weights))
+
+    # Nullable pd.NA in batch_key and nullable Float64 pseudotime (NaN pseudotime raises ValueError)
+    obs_na = pd.DataFrame({
+        "batch": pd.Series(["b0", "b1", pd.NA] * 40, dtype="string"),
+        "pt": pd.Series([0.1, 0.5, 0.9] * 40, dtype="Float64"),
+        "pt_nan": pd.Series([0.1, np.nan, 0.9] * 40, dtype="Float64"),
+    })
+    ad_na = ad.AnnData(X=rng.poisson(5.0, size=(120, 12)).astype(np.float64), obs=obs_na)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        r_na = fit(ad_na, tf_names=[0, 1], batch_key="batch", pseudotime="pt", device="cpu", compute_fdr=True)
+    assert np.all(np.isfinite(r_na.weights))
+    with pytest.raises(ValueError):
+        fit(ad_na, tf_names=[0, 1], batch_key="batch", pseudotime="pt_nan", device="cpu", compute_fdr=False)
+
+    # Non-finite expression raises ValueError
+    X_bad = X.copy()
+    X_bad[0, 1] = np.nan
+    with pytest.raises(ValueError):
+        Nomos(device="cpu").fit(X_bad, tf_names=[0, 1])
+def test_prior_mask_dataframe_ndarray_tensor_and_cuda():
+    import warnings
+    import torch
+
+    rng = np.random.default_rng(2026)
+    n, g = 300, 24
+    X = rng.poisson(3.0, size=(n, g)).astype(np.float64)
+    genes = [f"G{i}" for i in range(g)]
+    tfs = ["G0", "G1", "G2", "G3"]
+    mask_np = np.ones((4, g), dtype=bool)
+    mask_np[:, 12:] = False
+    mask_df = pd.DataFrame(mask_np, index=tfs, columns=genes)
+    mask_t_cpu = torch.as_tensor(mask_np, dtype=torch.bool, device="cpu")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        r_np = Nomos(device="cpu").fit(X, tf_names=tfs, gene_names=genes, prior_mask=mask_np, compute_fdr=True)
+        r_df = Nomos(device="cpu").fit(X, tf_names=tfs, gene_names=genes, prior_mask=mask_df, compute_fdr=True)
+        r_t = Nomos(device="cpu").fit(X, tf_names=tfs, gene_names=genes, prior_mask=mask_t_cpu, compute_fdr=True)
+
+    assert np.all(r_np.weights[:, 12:] == 0.0)
+    assert np.all(~r_np.selected[:, 12:])
+    assert float(np.max(np.abs(r_np.weights - r_df.weights))) < 1e-12
+    assert float(np.max(np.abs(r_np.weights - r_t.weights))) < 1e-12
+
+    if torch.cuda.is_available():
+        mask_t_cuda = torch.as_tensor(mask_np, dtype=torch.bool, device="cuda")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            r_g_df = Nomos(device="cuda").fit(X, tf_names=tfs, gene_names=genes, prior_mask=mask_df, compute_fdr=True)
+            r_g_t = Nomos(device="cuda").fit(X, tf_names=tfs, gene_names=genes, prior_mask=mask_t_cuda, compute_fdr=True)
+        assert np.all(r_g_df.weights[:, 12:] == 0.0)
+        assert float(np.max(np.abs(r_g_df.weights - r_np.weights))) < 1e-10
+        assert float(np.max(np.abs(r_g_t.weights - r_np.weights))) < 1e-10
+
+
+def test_bystander_5000_umi_closure_raw_and_log1p():
+    rng = np.random.default_rng(0)
+    n, tot, share = 3000, 5000.0, 0.20
+    z = rng.normal(size=n)
+    L = np.exp(rng.normal(0.0, 0.4, size=n))
+    A = rng.poisson((L * tot * share / 9.0 * np.exp(0.6 * z))[:, None], size=(n, 9))
+    B = rng.poisson(L[:, None] * tot * (1.0 - share) / 67.0, size=(n, 67))
+    X_raw = np.column_stack([A[:, 0], B[:, :7], A[:, 1:], B[:, 7:]]).astype(np.float64)
+    X_log1p = np.log1p(1e4 * X_raw / np.maximum(X_raw.sum(axis=1, keepdims=True), 1.0))
+
+    for X_in in (X_raw, X_log1p):
+        r = Nomos(device="cpu").fit(X_in, tf_names=list(range(8)), compute_fdr=True)
+        assert int(r.selected[0, 8:16].sum()) == 8
+        assert int(r.selected[:, 16:].sum()) == 0
+        assert float(r.evalues[:, 16:].mean()) <= 1.0
+
+
+def test_two_parent_equal_coregulators_raw_and_log1p():
+    rng = np.random.default_rng(11)
+    n = 4000
+    L = np.exp(rng.normal(0.0, 0.3, size=n))
+    z0 = rng.normal(size=n)
+    z1 = rng.normal(size=n)
+    tf0 = rng.poisson(L * 15.0 * np.exp(0.6 * z0))
+    tf1 = rng.poisson(L * 15.0 * np.exp(0.6 * z1))
+    tgts = rng.poisson((L * 15.0 * np.exp(0.45 * z0 + 0.45 * z1))[:, None], size=(n, 10))
+    bg = rng.poisson(L[:, None] * 15.0, size=(n, 200))
+    X_raw = np.column_stack([tf0, tf1, tgts, bg]).astype(np.float64)
+    X_log1p = np.log1p(1e4 * X_raw / np.maximum(X_raw.sum(axis=1, keepdims=True), 1.0))
+
+    for X_in in (X_raw, X_log1p):
+        r = Nomos(device="cpu").fit(X_in, tf_names=[0, 1], compute_fdr=True)
+        assert int(r.selected[:2, 2:12].sum()) >= 14
+        assert not bool(r.selected[0, 1]) and not bool(r.selected[1, 0])
+        assert int(r.selected[:, 12:].sum()) == 0
+
+
+def test_chunk_size_invariance():
+    rng = np.random.default_rng(72)
+    n, g = 2200, 80
+    z = rng.normal(size=(n, 3))
+    rates = np.exp(0.5 * (z @ rng.normal(size=(3, g))) + 0.5)
+    X = rng.poisson(rates).astype(np.float64)
+    tfs = list(range(10))
+    r_small = Nomos(device="cpu", chunk_size=512).fit(X, tf_names=tfs, compute_fdr=True)
+    r_large = Nomos(device="cpu", chunk_size=8192).fit(X, tf_names=tfs, compute_fdr=True)
+    assert float(np.max(np.abs(r_small.weights - r_large.weights))) < 1e-11
+    assert float(np.max(np.abs(r_small.evalues - r_large.evalues))) < 1e-10
+    assert int(np.sum(r_small.selected != r_large.selected)) == 0
+
+
+def test_perturbation_key_unequal_scale_simulate_perturbation():
+    for sigma_tf, true_beta in [(0.1, 5.0), (5.0, 0.1)]:
+        rng = np.random.default_rng(314)
+        n_ctrl, n_trt, g = 600, 150, 20
+        X_ctrl = rng.normal(0.0, 0.3, size=(n_ctrl, g))
+        X_ctrl[:, 0] = rng.normal(0.0, sigma_tf, size=n_ctrl)
+        X_ctrl[:, 1] = true_beta * X_ctrl[:, 0] + rng.normal(0.0, 0.15, size=n_ctrl)
+
+        X_trt = rng.normal(0.0, 0.3, size=(n_trt, g))
+        shift_tf = 3.0 * sigma_tf
+        X_trt[:, 0] = rng.normal(shift_tf, sigma_tf, size=n_trt)
+        X_trt[:, 1] = true_beta * X_trt[:, 0] + rng.normal(0.0, 0.15, size=n_trt)
+
+        X_all = np.vstack([X_ctrl, X_trt])
+        labels = np.array(["control"] * n_ctrl + ["G0"] * n_trt)
+        genes = [f"G{i}" for i in range(g)]
+        m = Nomos(device="cpu")
+        m.fit(X_all, tf_names=["G0", "G2", "G3"], gene_names=genes, perturbation_key=labels, control_label="control", compute_fdr=True)
+        pred = float(m.simulate_perturbation({"G0": 1.0})["G1"])
+        assert 0.5 * true_beta <= pred <= 1.5 * true_beta, f"sigma_tf={sigma_tf}, beta={true_beta}, got {pred}"
+
+
+def test_constant_1000_column_log1p_and_single_row_cell_activity():
+    rng = np.random.default_rng(404)
+    n, g = 1200, 40
+    L = np.exp(rng.normal(0.0, 0.3, size=n))
+    z = rng.normal(size=n)
+    tf0 = rng.poisson(L * 20.0 * np.exp(0.7 * z))
+    tgt = rng.poisson(L * 20.0 * np.exp(0.7 * z))
+    bg = rng.poisson(L[:, None] * 10.0, size=(n, g - 2))
+    X_cnt = np.column_stack([tf0, tgt, bg]).astype(np.float64)
+    X_nl = np.log1p(1e4 * X_cnt / np.maximum(X_cnt.sum(axis=1, keepdims=True), 1.0))
+
+    # Append a huge inactive constant column (1000.0 >> active max ~ 7.5)
+    X_const = np.column_stack([X_nl, np.full((n, 1), 1000.0, dtype=np.float64)])
+    m = Nomos(device="cpu")
+    r = m.fit(X_const, tf_names=[0, 2, 3, 4], compute_fdr=True)
+    assert np.isfinite(r.weights).all() and np.isfinite(r.evalues).all()
+    assert bool(r.selected[0, 1])
+
+    # Single-row cell_activity must match batch cell_activity identically (uses stored training _max_val_)
+    m_clean = Nomos(device="cpu")
+    m_clean.fit(X_nl, tf_names=[0, 2, 3, 4], compute_fdr=False)
+    act_batch = m_clean.cell_activity(X_nl).values
+    act_one = m_clean.cell_activity(X_nl[:1]).values
+    assert float(np.max(np.abs(act_one[0] - act_batch[0]))) < 1e-6
+
+
+def test_randomized_response_twosided_evalue_null_mean_le_1():
+    from nomos._evidence import randomized_response
+
+    rng = np.random.default_rng(999)
+    for n_per_arm in (15, 50):
+        e_means = []
+        for _ in range(150):
+            n = 2 * n_per_arm
+            rates = rng.normal(size=(n, 12))
+            strata = np.zeros(n, dtype=object)
+            ctrl = np.zeros(n, dtype=bool)
+            ctrl[:n_per_arm] = True
+            cond = np.array(["control"] * n_per_arm + ["TF0"] * n_per_arm, dtype=object)
+            # Measure null target e-values (unconditioned on self_e min, so test target cols directly via identical TF shift)
+            rates[n_per_arm:, 0] += 8.0
+            _, _, e_mat, _ = randomized_response(rates, strata, ctrl, cond, np.array([0]), ["TF0"], 0.05)
+            e_means.append(float(e_mat[0, 1:].mean()))
+        assert float(np.mean(e_means)) <= 1.05, f"n_per_arm={n_per_arm}, mean E={np.mean(e_means)}"
+
+
+def test_causal_triad_iffl_cascade_and_chain():
+    rng = np.random.default_rng(777)
+    n = 1500
+    # Incoherent Feed-Forward Loop: A -> B (+), B -> C (+), A -> C (- direct)
+    a = rng.normal(size=n)
+    b = 0.85 * a + 0.5 * rng.normal(size=n)
+    c = -0.60 * a + 0.80 * b + 0.4 * rng.normal(size=n)
+    bg = rng.normal(size=(n, 20))
+    X_iffl = np.column_stack([a, b, c, bg])
+    r_iffl = Nomos(device="cpu").fit(X_iffl, tf_names=[0, 1], compute_fdr=False)
+    assert float(r_iffl.weights[0, 2]) < 0.0, f"I-FFL direct A->C must be negative, got {r_iffl.weights[0, 2]}"
+    assert float(r_iffl.weights[1, 2]) > 0.0
+
+    # Non-Gaussian Chain: A -> B -> C (Darmois-Skitovich cause-residual orientation)
+    e_a = rng.laplace(0.0, 1.0, size=n)
+    e_b = 0.8 * e_a + 0.5 * rng.laplace(0.0, 1.0, size=n)
+    e_c = 0.8 * e_b + 0.5 * rng.laplace(0.0, 1.0, size=n)
+    bg2 = rng.laplace(0.0, 1.0, size=(n, 20))
+    X_ch = np.column_stack([e_a, e_b, e_c, bg2])
+    r_ch = Nomos(device="cpu").fit(X_ch, tf_names=[0, 1, 2], compute_fdr=False)
+    # Direct links A->B and B->C must exceed indirect A->C
+    assert abs(float(r_ch.weights[0, 1])) > abs(float(r_ch.weights[0, 2]))
+    assert abs(float(r_ch.weights[1, 2])) > abs(float(r_ch.weights[0, 2]))
+
+
+def test_wide_boundary_padding_and_native_wide_bystander_calibration():
+    """Verify zero G=10,000 discontinuity and zero bystander FP on native wide matrices."""
+    rng = np.random.default_rng(11)
+    n, n_act, n_bg = 1200, 9, 67
+    z = rng.normal(size=n)
+    lib = np.exp(rng.normal(0.0, 0.35, size=n))
+    share = 0.20
+    A = rng.poisson((lib * 2000.0 * share / n_act * np.exp(0.6 * z))[:, None], size=(n, n_act))
+    B = rng.poisson(lib[:, None] * 2000.0 * (1.0 - share) / n_bg, size=(n, n_bg))
+    X76 = np.column_stack([A[:, 0], B[:, :7], A[:, 1:], B[:, 7:]]).astype(np.float32)
+    tfs = list(range(8))
+
+    r76 = Nomos(device="cpu").fit(X76, tf_names=tfs, compute_fdr=True)
+    X10001 = np.hstack([X76, np.zeros((n, 10001 - 76), dtype=np.float32)])
+    r10001 = Nomos(device="cpu").fit(X10001, tf_names=tfs, compute_fdr=True)
+    assert np.allclose(r76.weights, r10001.weights[:, :76], atol=1e-12)
+    assert np.array_equal(r76.selected, r10001.selected[:, :76])
+    assert int(r10001.selected[0, 8:16].sum()) == 8
+    assert int(r10001.selected[0, 16:76].sum()) == 0
+
+
+def test_wide_spectral_view_memory_bounded_and_null_calibrated():
+    """Verify WideSpectralView activates cleanly on G_act > 8,000 with 0 null false calls."""
+    from scipy import sparse
+
+    rng = np.random.default_rng(17)
+    n, g, t = 400, 8200, 12
+    p = np.clip(rng.lognormal(-2.8, 0.7, size=g), 0.02, 0.6)
+    X = sparse.csr_matrix(rng.poisson(p[None, :], size=(n, g)).astype(np.float32))
+    res = Nomos(device="cpu").fit(X, tf_names=list(range(t)), compute_fdr=True)
+    assert res.weights.shape == (t, g)
+    assert bool(np.isfinite(res.weights).all())
     assert int(res.selected.sum()) == 0
 
 
-def test_compositional_dominant_gene_shuffled_null():
-    """Regression test: leave-gene-out exposure prevents dominant genes from triggering false calls on independent NB counts."""
-    rng = np.random.default_rng(5)
-    N, G = 1500, 50
-    means = np.full(G, 0.4)
-    means[:3] = 40.0  # 3 dominant genes carrying >85% of UMI counts!
-    Y = rng.negative_binomial(n=2.0, p=2.0 / (2.0 + means[None, :]), size=(N, G)).astype(np.float32)
-    res = nomos.Nomos(device="cpu", seed=42).fit(Y, tf_names=list(range(10)), compute_fdr=True, fdr_alpha=0.05)
-    assert int(res.selected.sum()) <= 3, f"Compositional leak called {int(res.selected.sum())} null edges"
-
-
-def test_negative_feedback_cycle_directionality():
-    rng = np.random.default_rng(42)
-    N, G, T = 1500, 12, 4
-    B = np.zeros((G, G))
-    B[1, 0] = 0.75
-    B[0, 1] = -0.75
-    B[2, 1] = 0.70
-    B[3, 2] = 0.65
-    for g in range(T, G):
-        B[g, g % T] = 0.75
-    eps = (rng.gamma(1.3, 1.0, size=(N, G)) - 1.3) / np.sqrt(1.3)
-    Z = (eps @ np.linalg.inv(np.eye(G) - B).T).astype(np.float32)
-
-    res = nomos.Nomos(device="cpu", seed=42).fit(Z, tf_names=list(range(T)), compute_fdr=False)
-    assert res.diagnostics["kappa_shot"] < 0.1
-    assert res.weights[0, 1] > 0.1 and res.weights[1, 0] < -0.1
-    assert abs(res.weights[1, 2]) > abs(res.weights[2, 1])
-
-
-def test_streaming_matches_inmemory_on_continuous_and_counts():
-    """Regression test: chunked-Gram solver agrees tightly across N=32,768 and N=32,769 on BOTH counts and skewed continuous data."""
-    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=32769, n_genes=25, n_tfs=5, seed=5)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    # 1. Counts
-    r_mem = nomos.Nomos(device=dev, seed=42).fit(Y[:32768], tf_names=list(range(5)), gene_names=genes, compute_fdr=True)
-    r_str = nomos.Nomos(device=dev, seed=42, chunk_size=8192).fit(Y, tf_names=list(range(5)), gene_names=genes, compute_fdr=True)
-    corr_c = float(np.corrcoef(r_mem.weights.ravel(), r_str.weights.ravel())[0, 1])
-    assert corr_c > 0.99, f"Counts streaming corr too low: {corr_c:.4f}"
-
-    # 2. Skewed continuous (tests StreamingCopulaMapper!)
-    X_cont = np.log1p(Y * 10.0)
-    rc_mem = nomos.Nomos(device=dev, seed=42).fit(X_cont[:32768], tf_names=list(range(5)), gene_names=genes, compute_fdr=True)
-    rc_str = nomos.Nomos(device=dev, seed=42, chunk_size=8192).fit(X_cont, tf_names=list(range(5)), gene_names=genes, compute_fdr=True)
-    corr_cont = float(np.corrcoef(rc_mem.weights.ravel(), rc_str.weights.ravel())[0, 1])
-    assert corr_cont > 0.985, f"Continuous streaming copula corr too low: {corr_cont:.4f}"
-
-
-def test_defensive_api_validation_and_rng_isolation():
-    """Verify COO sparse support, missing layer KeyError, missing FDR ValueError, and caller RNG isolation."""
-    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=100, n_genes=20, n_tfs=4, seed=3)
-    # Direct COO sparse input must work cleanly
-    res_coo = nomos.Nomos(device="cpu", seed=42).fit(sp.coo_matrix(Y), tf_names=list(range(4)), gene_names=genes, compute_fdr=False)
-    assert np.isfinite(res_coo.weights).all()
-    adata = ad.AnnData(X=sp.csr_matrix(Y))
-    adata.var_names = genes
-
-    np.random.seed(999)
-    before = np.random.rand()
-    np.random.seed(999)
-    _ = np.random.rand()
-    # Fit must NOT disturb global np.random state
-    np.random.seed(999)
-    res = nomos.Nomos(device="cpu", seed=42).fit(adata, tf_names=tfs, compute_fdr=False)
-    after = np.random.rand()
-    assert abs(before - after) < 1e-12
-
-    with pytest.raises(KeyError):
-        nomos.Nomos(device="cpu").fit(adata, tf_names=tfs, layer="nonexistent_layer")
-    with pytest.raises(ValueError):
-        res.regulons(fdr=0.05)
-    with pytest.raises(ValueError):
-        nomos.Nomos(device="cpu").fit(adata, tf_names=tfs, pseudotime=np.zeros(5))
-
-
-def test_tf_shuffled_and_all_shuffled_skewed_counts_null():
-    """v1.1.0 regression: collider-free exposure + centered non-TF epistasis CV yield 0 calls & R_epi=0 on skewed shuffled counts."""
-    rng = np.random.default_rng(123)
-    N, G, T = 2000, 120, 12
-    # Realistic depth-coupled NB counts with heavy right-skewed gene means (like Perturb-seq controls!)
-    lib = np.exp(rng.normal(0, 0.45, size=(N, 1)))
-    H = rng.normal(0, 1, size=(N, 3))
-    Lam = rng.normal(0, 0.5, size=(G, 3))
-    base_mu = np.exp(rng.normal(-1.5, 1.4, size=(1, G)))
-    Y = rng.poisson(lib * base_mu * np.exp(np.clip(H @ Lam.T, -2.5, 2.5))).astype(np.float32)
-
-    # 1. All genes independently shuffled -> 0 FDR calls, R_epi == 0, rho_lib == 0!
-    Y_all = Y.copy()
-    for g in range(G):
-        Y_all[:, g] = Y_all[rng.permutation(N), g]
-    r_all = nomos.Nomos(device="cpu", seed=42).fit(Y_all, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
-    assert r_all.diagnostics["rho_lib"] == 0.0
-    assert int(r_all.selected.sum()) == 0
-    assert r_all.diagnostics["R_epi"] == 0
-
-    # 2. Only TFs shuffled (non-TFs keep strong depth + 3 latent programs!) -> 0 FDR calls, R_epi == 0!
-    Y_tf = Y.copy()
-    for t in range(T):
-        Y_tf[:, t] = Y_tf[rng.permutation(N), t]
-    r_tf = nomos.Nomos(device="cpu", seed=42).fit(Y_tf, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
-    assert r_tf.diagnostics["rho_lib"] > 0.3
-    assert int(r_tf.selected.sum()) == 0
-    assert r_tf.diagnostics["R_epi"] == 0
-
-
-def test_unconfounded_network_fdr_and_scale_invariance():
-    """Regression test: CATE-RR preserves nominal FDR (~0.05) & 100% recall on unconfounded linear networks and handles 1e-7 scaling."""
-    rng = np.random.default_rng(7)
-    N, T, G = 4000, 20, 200
-    W_true = np.zeros((T, G), dtype=np.float64)
-    true_edges = set()
-    for t in range(T):
-        tgts = rng.choice(np.arange(T, G), size=10, replace=False)
-        W_true[t, tgts] = rng.choice([-1.0, 1.0], size=10) * 0.65
-        for g in tgts:
-            true_edges.add((t, int(g)))
-    Zt = rng.normal(0, 1, size=(N, T))
-    Zn = Zt @ W_true[:, T:] + rng.normal(0, 1, size=(N, G - T))
-    X = np.concatenate([Zt, Zn], axis=1).astype(np.float32)
-
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    res = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
-    rs, cs = np.where(res.selected)
-    tp = sum(1 for r_i, c_i in zip(rs, cs) if (int(r_i), int(c_i)) in true_edges)
-    tt_fp = sum(1 for r_i, c_i in zip(rs, cs) if c_i < T)
-    fdp = (len(rs) - tp) / max(len(rs), 1)
-    recall = tp / len(true_edges)
-    assert tt_fp == 0, f"Expected 0 TF->TF collider false positives, got {tt_fp}"
-    assert fdp <= 0.12, f"Expected near-nominal FDP <= 0.12 on unconfounded network, got {fdp:.4f}"
-    assert recall >= 0.95, f"Expected recall >= 0.95, got {recall:.4f}"
-
-    # Tiny-magnitude scale invariance (X * 1e-7)
-    res_tiny = nomos.Nomos(device=dev, seed=42).fit((X * 1e-7).astype(np.float32), tf_names=list(range(T)), compute_fdr=False)
-    assert np.allclose(res.weights, res_tiny.weights, atol=1e-3)
-
-
-def test_gamma_skewed_unconfounded_inmemory_and_streaming_no_collider():
-    """Regression test: skewed Gamma unconfounded network must not open TF-TF colliders even when K_conf > 0."""
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    for N_cells in [5000, 34000]:
-        rng = np.random.default_rng(0)
-        T, G = 20, 200
-        W_t = np.zeros((T, G), dtype=np.float64)
-        te = set()
-        for t in range(T):
-            tgts = rng.choice(np.arange(T, G), size=10, replace=False)
-            W_t[t, tgts] = rng.choice([-1.0, 1.0], size=10) * 0.6
-            for g in tgts:
-                te.add((t, int(g)))
-        Zt = rng.gamma(1.0, 1.0, size=(N_cells, T)) - 1.0
-        Zn = Zt @ W_t[:, T:] + rng.normal(0, 1, size=(N_cells, G - T))
-        X = np.concatenate([Zt, Zn], axis=1).astype(np.float32)
-        res = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
-        rs, cs = np.where(res.selected)
-        tp = sum(1 for r_i, c_i in zip(rs, cs) if (int(r_i), int(c_i)) in te)
-        tt_fp = sum(1 for r_i, c_i in zip(rs, cs) if c_i < T)
-        fdp = (len(rs) - tp) / max(len(rs), 1)
-        assert tt_fp <= 5, f"N={N_cells}: unexpected TF->TF collider FPs: {tt_fp}"
-        assert fdp <= 0.12, f"N={N_cells}: FDP inflated to {fdp:.4f}"
-        assert tp / len(te) >= 0.98
-
-
-def test_cate_rr_confounded_hidden_factors_fdr():
-    """v1.2.0 regression: CATE-RR Huber-initialized Cauchy Mirror e-BH controls FDP even with strong hidden factors (H != 0)."""
-    rng = np.random.default_rng(100)
-    N, T, G = 6000, 20, 200
-    B = np.zeros((G, T), dtype=np.float64)
-    te = set()
-    for t in range(T):
-        tg = rng.choice(np.arange(T, G), size=10, replace=False)
-        B[tg, t] = rng.choice([-1.0, 1.0], size=10) * 0.65
-        for g in tg:
-            te.add((t, int(g)))
-    H = rng.normal(size=(N, 3))
-    Lt = rng.normal(0, 0.6, size=(T, 3))
-    Ln = rng.normal(0, 0.6, size=(G - T, 3))
-    Zt = rng.normal(size=(N, T)) + H @ Lt.T
-    Zn = Zt @ B[T:].T + H @ Ln.T + rng.normal(size=(N, G - T))
-    X = np.concatenate([Zt, Zn], axis=1).astype(np.float32)
-
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    res = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
-    rs, cs = np.where(res.selected)
-    tp = sum(1 for r_i, c_i in zip(rs, cs) if (int(r_i), int(c_i)) in te)
-    fdp = (len(rs) - tp) / max(len(rs), 1)
-    assert fdp <= 0.15, f"Expected CATE-RR confounded FDP <= 0.15, got {fdp:.4f}"
-    assert tp / len(te) >= 0.95, f"Expected recall >= 0.95, got {tp / len(te):.4f}"
-
-
-def test_silent_genes_invariance_in_deconfounding_and_fdr():
-    """Regression test: appending >50% all-zero silent genes must not disable deconfounding or inflate FDP."""
-    rng = np.random.default_rng(100)
-    N, T, G = 4000, 15, 120
-    B = np.zeros((G, T), dtype=np.float64)
-    te = set()
-    for t in range(T):
-        tg = rng.choice(np.arange(T, G), size=8, replace=False)
-        B[tg, t] = rng.choice([-1.0, 1.0], size=8) * 0.65
-        for g in tg:
-            te.add((t, int(g)))
-    H = rng.normal(size=(N, 3))
-    Zt = rng.normal(size=(N, T)) + H @ rng.normal(0, 0.6, size=(T, 3)).T
-    Zn = Zt @ B[T:].T + H @ rng.normal(0, 0.6, size=(G - T, 3)).T + rng.normal(size=(N, G - T))
-    X_clean = np.concatenate([Zt, Zn], axis=1).astype(np.float32)
-    X_padded = np.concatenate([X_clean, np.zeros((N, 150), dtype=np.float32)], axis=1)
-
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    r0 = nomos.Nomos(device=dev, seed=42).fit(X_clean, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
-    r1 = nomos.Nomos(device=dev, seed=42).fit(X_padded, tf_names=list(range(T)), compute_fdr=True, fdr_alpha=0.05)
-    assert r0.diagnostics["K_conf"] == r1.diagnostics["K_conf"]
-    assert np.allclose(r0.weights, r1.weights[:, :G], atol=1e-4)
-    rs, cs = np.where(r1.selected)
-    tp = sum(1 for r_i, c_i in zip(rs, cs) if (int(r_i), int(c_i)) in te)
-    fdp = (len(rs) - tp) / max(len(rs), 1)
-    assert fdp <= 0.15, f"Silent-gene padding inflated FDP to {fdp:.4f}"
-
-
-def test_streaming_epistasis_collider_free_and_intermediate_kappa_parity():
-    """Regression tests: streaming epistasis rejects dominant-TF null counts; intermediate-kappa streaming matches CPU."""
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    rng = np.random.default_rng(77)
-    # 1. Dominant independent TFs at N=34,000 -> streaming epistasis R_epi must stay 0!
-    N, G, T = 34000, 30, 6
-    means = np.full(G, 2.0); means[:3] = 150.0
-    Y = rng.negative_binomial(2.0, 2.0 / (2.0 + means[None, :]), size=(N, G)).astype(np.float32)
-    res = nomos.Nomos(device=dev, seed=42).fit(Y, tf_names=list(range(T)), compute_fdr=False)
-    assert res.diagnostics["R_epi"] == 0, f"Spurious streaming compositional epistasis: R_epi={res.diagnostics['R_epi']}"
-
-    # 2. Underdispersed Binomial(2) counts (0.5 < kappa < 0.999): transform_chunk_torch matches transform_chunk!
-    from nomos._canonical import StreamingCanonicalTransform
-    # Smooth fractional-count test (0 < kappa < 1): transform_chunk_torch matches transform_chunk bit-for-bit!
-    Xb = (rng.binomial(2, 0.35, size=(500, 20)) + rng.uniform(0.0, 0.15, size=(500, 20))).astype(np.float32)
-    tr = StreamingCanonicalTransform(seed=42).fit(Xb, tf_indices=np.arange(4))
-    assert 0.05 < tr.kappa_shot < 0.99
-    z_cpu, _ = tr.transform_chunk(Xb, 0, 500, apply_copula=True, return_pert=False)
-    z_gpu = tr.transform_chunk_torch(Xb, 0, 500, torch.device(dev), apply_copula=True, return_pert=False).cpu().numpy()
-    assert float(np.max(np.abs(z_cpu - z_gpu))) < 1e-5
-
-
-def test_zero_cliff_monotonicity_and_affine_pseudotime_invariance():
-    """Verify zero non-monotone spectral jumps, smooth kappa interpolation, and affine pseudotime invariance."""
-    # 1. Live strictly monotone spectral contraction in simulate_perturbation() across eig_max ~ 0.90!
-    rng_m = np.random.default_rng(42)
-    eps_m = rng_m.normal(0.0, 1.0, (3000, 12))
-    z_m = np.random.default_rng(777).normal(0.0, 1.0, (3000, 1))
-    names_m = [f"TF{i}" for i in range(12)]
-    norms_m = []
-    for s in [0.4500, 0.4505, 0.45075, 0.4510]:
-        Xm = eps_m.copy()
-        Xm[:, :6] = s * 3.0 * z_m + np.sqrt(1.0 - 0.2 * s) * eps_m[:, :6]
-        mm = nomos.Nomos(device="cpu", seed=42)
-        mm.fit(Xm.astype(np.float32), tf_names=names_m, gene_names=names_m, compute_fdr=False)
-        norms_m.append(float(np.linalg.norm(mm.simulate_perturbation({"TF0": 1.0}, n_steps=5, as_series=False))))
-    assert all(norms_m[i] < norms_m[i + 1] for i in range(len(norms_m) - 1)), f"Non-monotone rollout: {norms_m}"
-
-    # 2. Affine pseudotime invariance: pt and 100*pt + 50 must produce identical weights!
-    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=300, n_genes=20, n_tfs=5, seed=9)
-    pt = np.linspace(0.0, 1.0, 300)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    r1 = nomos.Nomos(device=dev, seed=42).fit(Y, tf_names=tfs, gene_names=genes, pseudotime=pt, compute_fdr=False)
-    r2 = nomos.Nomos(device=dev, seed=42).fit(Y, tf_names=tfs, gene_names=genes, pseudotime=100.0 * pt + 50.0, compute_fdr=False)
-    assert np.allclose(r1.weights, r2.weights, atol=1e-5)
-
-    # 3. Smooth kappa continuity across jittered integers (zero cliff at kappa=0.5!)
-    base, genes_j, tfs_j, _ = _make_synthetic_counts(n_cells=600, n_genes=25, n_tfs=5, seed=11)
-    u_fix = np.random.default_rng(11).uniform(0.0, 1.0, size=base.shape).astype(np.float32)
-    ws = []
-    kappas = []
-    for eps in [0.18, 0.21, 0.24, 0.27]:
-        Xj = np.where(base > 0, base + eps * u_fix, 0.0).astype(np.float32)
-        res = nomos.Nomos(device=dev, seed=42).fit(Xj, tf_names=tfs_j, gene_names=genes_j, compute_fdr=False)
-        kappas.append(res.diagnostics["kappa_shot"])
-        ws.append(res.weights)
-    # Verify kappas cross 0.5 smoothly and adjacent weight matrices stay highly correlated (no regime cliff!)
-    assert min(kappas) < 0.5 < max(kappas), f"Expected kappas to span 0.5, got {kappas}"
-    for i in range(len(ws) - 1):
-        c = float(np.corrcoef(ws[i].ravel(), ws[i + 1].ravel())[0, 1])
-        assert c > 0.95, f"Discontinuous cliff across kappa={kappas[i]}->{kappas[i+1]}: corr={c:.4f}"
-
-
-def test_cyclic_boundary_32768_32769_and_sym2_epistasis_invariance():
-    """Verify zero cyclic cliff across N=32,768->32,769 and zero epistasis cliff across T=32->33 or silent genes."""
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    # 1. Cyclic negative-feedback parity across 32,768 -> 32,769
-    N, G, T = 32769, 12, 4
-    B = np.zeros((G, G))
-    B[1, 0] = 0.75; B[0, 1] = -0.75; B[2, 1] = 0.70; B[3, 2] = 0.65
-    for g in range(T, G):
-        B[g, g % T] = 0.75
-    ep = (np.random.default_rng(42).gamma(1.3, 1.0, size=(N, G)) - 1.3) / np.sqrt(1.3)
-    Zc = (ep @ np.linalg.inv(np.eye(G) - B).T).astype(np.float32)
-    ra = nomos.Nomos(device=dev, seed=42).fit(Zc[:32768], tf_names=list(range(T)), compute_fdr=False)
-    rb = nomos.Nomos(device=dev, seed=42).fit(Zc[:32769], tf_names=list(range(T)), compute_fdr=False)
-    assert abs(ra.diagnostics["lam_cyc"] - rb.diagnostics["lam_cyc"]) < 0.02
-    assert float(np.max(np.abs(ra.weights[:, :T] - rb.weights[:, :T]))) < 0.02
-
-    # 2. Orthogonally invariant Sym^2 epistasis across T=32 -> 33 and appended silent TF + 100 silent non-TFs
-    rng = np.random.default_rng(0)
-    Ne, Ge = 2000, 80
-    Z0 = rng.normal(size=(Ne, Ge))
-    Z0[:, 1] = 0.85 * Z0[:, 0] + np.sqrt(1.0 - 0.85 ** 2) * rng.normal(size=Ne)
-    Z0[:, 33:50] += (2.0 * np.tanh(Z0[:, 0]) * np.tanh(Z0[:, 1]))[:, None]
-    Z0 = Z0.astype(np.float32)
-    r32 = nomos.Nomos(device=dev, seed=42).fit(Z0, tf_names=list(range(32)), compute_fdr=False)
-    r33 = nomos.Nomos(device=dev, seed=42).fit(Z0, tf_names=list(range(33)), compute_fdr=False)
-    Z_sil = np.hstack([Z0[:, :32], np.zeros((Ne, 1), dtype=np.float32), Z0[:, 32:], np.zeros((Ne, 100), dtype=np.float32)])
-    rsil = nomos.Nomos(device=dev, seed=42).fit(Z_sil, tf_names=list(range(33)), compute_fdr=False)
-    assert r32.diagnostics["R_epi"] >= 1 and r33.diagnostics["R_epi"] >= 1
-    assert rsil.diagnostics["R_epi"] == r32.diagnostics["R_epi"]
-    assert abs(rsil.diagnostics["gamma_epi"] - r32.diagnostics["gamma_epi"]) < 1e-3
-
-
-def test_degenerate_constant_rank1_and_small_n_fdr():
-    """Verify constant matrices, exact rank-1 collinear matrices, and N=39 small-sample FDR never crash."""
-    # Constant matrix
-    X_const = np.full((200, 20), 2.0, dtype=np.float32)
-    rc = nomos.Nomos(device="cpu", seed=42).fit(X_const, tf_names=list(range(5)))
-    assert np.all(rc.weights == 0.0) and np.all(np.isfinite(rc.weights))
-
-    # Exact rank-1 collinear matrix
-    rng = np.random.default_rng(42)
-    X_r1 = (rng.uniform(0, 10, (500, 1)) @ rng.uniform(0.5, 2.0, (1, 30))).astype(np.float32)
-    rr1 = nomos.Nomos(device="cpu", seed=42).fit(X_r1, tf_names=list(range(8)))
-    assert np.all(np.isfinite(rr1.weights))
-
-    # N=39 small-sample FDR produces valid qvalues & selected (no silent None cliff at N=40)
-    X_n = rng.standard_normal((39, 30)).astype(np.float32) + 5.0
-    r39 = nomos.Nomos(device="cpu", seed=42).fit(X_n, tf_names=list(range(8)), compute_fdr=True)
-    assert r39.selected is not None and r39.qvalues is not None
-
-
-def test_log1p_sparse_kconf_and_vuong_stability():
-    """Verify unit-variance copula keeps K_conf bounded on sparse log1p(CP10K) counts and Vuong flow is stable under 1-cell drops."""
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    rng = np.random.default_rng(19)
-    N, G, T = 1500, 300, 10
-    H = rng.normal(size=(N, 3))
-    Lam = rng.normal(0.0, 0.5, size=(G, 3))
-    Y_raw = rng.poisson(np.exp(np.clip(H @ Lam.T - 1.8, -4.0, 2.5))).astype(np.float32)
-    lib = np.maximum(Y_raw.sum(axis=1, keepdims=True), 1.0)
-    X_log1p = np.log1p(Y_raw * (1e4 / lib)).astype(np.float32)
-    res_raw = nomos.Nomos(device=dev, seed=42).fit(Y_raw, tf_names=list(range(T)), compute_fdr=False)
-    res_log = nomos.Nomos(device=dev, seed=42).fit(X_log1p, tf_names=list(range(T)), compute_fdr=False)
-    # Unit-variance copula prevents sparse tied-zero K_conf explosion (must stay close to raw-count K_conf!)
-    assert res_log.diagnostics["K_conf"] <= max(res_raw.diagnostics["K_conf"] * 3, 15), (
-        f"Sparse log1p K_conf exploded: {res_log.diagnostics['K_conf']} vs raw {res_raw.diagnostics['K_conf']}"
-    )
-    # Stabilized Vuong cyclic flow stays consistent across 1-cell drops
-    r_drop = nomos.Nomos(device=dev, seed=42).fit(X_log1p[:-1], tf_names=list(range(T)), compute_fdr=False)
-    assert abs(res_log.diagnostics["lam_cyc"] - r_drop.diagnostics["lam_cyc"]) < 0.05
-
-
-def test_copula_row_independence_t1_ipr_and_tiny_positive_scale():
-    """Verify copula row-independence (1-cell activity & sorted-chunk invariance), T=1 IPR silent-TF invariance, and tiny positive scale invariance."""
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    # 1. Row-independent copula: 1-cell cell_activity matches batch & sorted 2-cell-type N=16,384 is chunk-invariant!
-    rng = np.random.default_rng(77)
-    N_c, G_c, T_c = 16384, 30, 6
-    X_a = rng.normal(0.0, 1.0, size=(N_c // 2, G_c))
-    X_b = rng.normal(0.0, 1.0, size=(N_c // 2, G_c))
-    X_a[:, :10] -= 0.7; X_b[:, :10] += 0.7
-    X_sorted = np.vstack([X_a, X_b]).astype(np.float32)
-    m_8k = nomos.Nomos(device=dev, seed=42, chunk_size=8192)
-    r_8k = m_8k.fit(X_sorted, tf_names=list(range(T_c)), compute_fdr=False)
-    r_16k = nomos.Nomos(device=dev, seed=42, chunk_size=16384).fit(X_sorted, tf_names=list(range(T_c)), compute_fdr=False)
-    rel_chunk = float(np.linalg.norm(r_8k.weights - r_16k.weights) / max(np.linalg.norm(r_16k.weights), 1e-8))
-    assert rel_chunk < 1e-3, f"Sorted continuous chunk-size discrepancy: {rel_chunk}"
-    act_full = m_8k.cell_activity(X_sorted[:32])
-    act_one = m_8k.cell_activity(X_sorted[:1])
-    assert np.allclose(act_one.to_numpy()[0], act_full.to_numpy()[0], atol=1e-4)
-
-    # 2. T=1 IPR silent-TF invariance (no len(tf_idx) >= 2 cliff!)
-    X_t1 = rng.normal(size=(600, 40)).astype(np.float32)
-    X_t1[:, 2:20] += 0.7 * X_t1[:, [0]]
-    X_t1[:, 1] = 0.0
-    r_t1 = nomos.Nomos(device=dev, seed=42).fit(X_t1, tf_names=[0], compute_fdr=False)
-    r_t2_sil = nomos.Nomos(device=dev, seed=42).fit(X_t1, tf_names=[0, 1], compute_fdr=False)
-    assert np.allclose(r_t1.weights[0], r_t2_sil.weights[0], atol=1e-3)
-
-    # 3. Tiny positive float scale robustness (1e-13 * abs(X) must NOT wipe active_mask or produce NaN!)
-    X_pos = np.abs(rng.normal(size=(400, 25))).astype(np.float32) + 0.1
-    X_pos[:, 5:] += 0.6 * X_pos[:, :5] @ rng.normal(0, 0.5, size=(5, 20)).astype(np.float32)
-    X_pos = np.maximum(X_pos, 1e-3).astype(np.float32)
-    r_base = nomos.Nomos(device="cpu", seed=42).fit(X_pos, tf_names=list(range(5)), compute_fdr=False)
-    r_tiny = nomos.Nomos(device="cpu", seed=42).fit((X_pos * 1e-13).astype(np.float64), tf_names=list(range(5)), compute_fdr=False)
-    assert np.all(np.isfinite(r_tiny.weights)) and np.linalg.norm(r_tiny.weights) > 0.1
-    assert float(np.corrcoef(r_base.weights.ravel(), r_tiny.weights.ravel())[0, 1]) > 0.90
-    # Signed continuous data is strictly scale-invariant down to 1e-13!
-    X_sgn = (X_pos - X_pos.mean(axis=0, keepdims=True)).astype(np.float64)
-    r_s1 = nomos.Nomos(device="cpu", seed=42).fit(X_sgn, tf_names=list(range(5)), compute_fdr=False)
-    r_s2 = nomos.Nomos(device="cpu", seed=42).fit(X_sgn * 1e-13, tf_names=list(range(5)), compute_fdr=False)
-    assert np.allclose(r_s1.weights, r_s2.weights, atol=1e-5)
-
-
-def test_cell_activity_aligns_genes_by_name():
-    """cell_activity() aligns AnnData and DataFrame columns by gene name rather than position."""
-    import anndata as ad
-    import pandas as pd
-    import scipy.sparse as sp
-
-    rng = np.random.default_rng(0)
-    N, G, T = 240, 24, 4
-    tf = rng.normal(0.0, 1.0, size=(N, T))
-    W = np.zeros((T, G), dtype=np.float64)
-    W[np.arange(T), np.arange(T)] = 1.0
-    for g in range(T, G):
-        W[rng.integers(T), g] = rng.choice([-1.0, 1.0]) * 0.8
-    genes = [f"g{i}" for i in range(G)]
-    counts = rng.poisson(np.exp(1.0 + 0.6 * (tf @ W) + rng.normal(0.0, 0.2, size=(N, G)))).astype(np.float32)
-    df = pd.DataFrame(counts, columns=genes)
-
-    model = nomos.Nomos(device="cpu", seed=0)
-    model.fit(df, tf_names=genes[:T], compute_fdr=False)
-    act_ref = model.cell_activity(df)
-
-    perm = list(rng.permutation(genes))
-    act_df_perm = model.cell_activity(df[perm])
-    assert np.allclose(act_df_perm.to_numpy(), act_ref.to_numpy(), atol=1e-6)
-
-    adata = ad.AnnData(X=sp.csr_matrix(counts), var=pd.DataFrame(index=genes))
-    act_ad_perm = model.cell_activity(adata[:, perm].copy())
-    assert np.allclose(act_ad_perm.to_numpy(), act_ref.to_numpy(), atol=1e-6)
-
-    df_extra = df[perm].copy()
-    df_extra["extra_gene"] = 1.0
-    act_df_extra = model.cell_activity(df_extra)
-    assert np.allclose(act_df_extra.to_numpy(), act_ref.to_numpy(), atol=1e-6)
-
-    adata_extra = ad.AnnData(
-        X=df_extra.to_numpy(dtype=np.float32),
-        var=pd.DataFrame(index=list(df_extra.columns)),
-    )
-    act_ad_extra = model.cell_activity(adata_extra)
-    assert np.allclose(act_ad_extra.to_numpy(), act_ref.to_numpy(), atol=1e-6)
-
-    with pytest.raises(KeyError):
-        model.cell_activity(df[genes[:-1]])
-
-
-def test_duplicate_tf_names_are_deduplicated():
-    """Duplicate TF names or equivalent integer indices must not duplicate predictor columns."""
-    Y, genes, tfs, _ = _make_synthetic_counts(seed=7)
-    r1 = nomos.Nomos(device="cpu", seed=1).fit(Y, gene_names=genes, tf_names=tfs, compute_fdr=False)
-    r2 = nomos.Nomos(device="cpu", seed=1).fit(Y, gene_names=genes, tf_names=tfs + [tfs[0], 0], compute_fdr=False)
-    assert list(r2.tf_names) == list(r1.tf_names)
-    np.testing.assert_allclose(r2.weights, r1.weights)
-
-
-def test_dataframe_prior_aligns_by_name_and_validates_labels():
-    """Labeled DataFrame priors must align by TF row and gene column name, not position."""
-    import pandas as pd
-
-    Y, genes, tfs, _ = _make_synthetic_counts(seed=11)
-    rng = np.random.default_rng(11)
-    T, G = len(tfs), len(genes)
-    P_raw = rng.uniform(0.1, 3.0, size=(T, G)).astype(np.float64)
-    P_df = pd.DataFrame(P_raw, index=tfs, columns=genes)
-
-    # Permute both TF rows and gene columns (e.g., alphabetical export vs unsorted adata.var_names)
-    row_perm = list(rng.permutation(tfs))
-    col_perm = list(rng.permutation(genes))
-    P_perm = P_df.loc[row_perm, col_perm]
-
-    # Superset DataFrame with extra TFs and extra genes
-    P_super = P_perm.copy()
-    P_super["EXTRA_GENE"] = 5.0
-    P_super.loc["EXTRA_TF"] = 2.0
-
-    r_arr = nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_raw, compute_fdr=True)
-    r_df = nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_df, compute_fdr=True)
-    r_perm = nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_perm, compute_fdr=True)
-    r_super = nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_super, compute_fdr=True)
-
-    for res in (r_df, r_perm, r_super):
-        np.testing.assert_allclose(res.weights, r_arr.weights, atol=1e-6)
-        np.testing.assert_array_equal(res.selected, r_arr.selected)
-        np.testing.assert_allclose(res.qvalues, r_arr.qvalues, atol=1e-6)
-
-    # Missing TF row label -> clear ValueError
-    with pytest.raises(ValueError, match="absent from prior index"):
-        nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_df.iloc[:-1, :], compute_fdr=False)
-
-    # Missing gene column label -> clear ValueError
-    with pytest.raises(ValueError, match="absent from prior columns"):
-        nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_df.iloc[:, :-1], compute_fdr=False)
-
-    # Duplicate row or column labels -> clear ValueError
-    P_dup_row = pd.concat([P_df, P_df.iloc[:1, :]], axis=0)
-    with pytest.raises(ValueError, match="duplicate row labels"):
-        nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_dup_row, compute_fdr=False)
-
-    P_dup_col = pd.concat([P_df, P_df.iloc[:, :1]], axis=1)
-    with pytest.raises(ValueError, match="duplicate column labels"):
-        nomos.Nomos(device="cpu", seed=42).fit(Y, gene_names=genes, tf_names=tfs, prior=P_dup_col, compute_fdr=False)
-
-
-def test_state_weights_preserve_tf_to_tf_and_groupby_and_assign_states():
-    """Cell-state regulons preserve TF->TF edges, support groupby labels & assign_states()."""
-    rng = np.random.default_rng(101)
-    N, G, T = 1200, 60, 8
-    Zt = rng.normal(size=(N, T))
-    # True directed TF->TF chain: TF0 -> TF1 -> TF2 -> TF3
-    Zt[:, 1] += 0.8 * Zt[:, 0]
-    Zt[:, 2] += 0.8 * Zt[:, 1]
-    Zt[:, 3] += 0.8 * Zt[:, 2]
-    Zn = Zt @ rng.normal(0, 0.3, size=(T, G - T)) + rng.normal(size=(N, G - T))
-    X = np.hstack([Zt, Zn]).astype(np.float32)
-    labels = np.array(["TypeA"] * (N // 2) + ["TypeB"] * (N - N // 2))
-    genes = [f"G{i}" for i in range(G)]
-
-    # 1. Unsupervised landmarks: TF->TF chain edges must NOT be crushed 900x!
-    m = nomos.Nomos(device="cpu", seed=42)
-    r = m.fit(X, tf_names=genes[:T], gene_names=genes, compute_fdr=False)
-    chain_glob = np.mean([abs(r.weights[0, 1]), abs(r.weights[1, 2]), abs(r.weights[2, 3])])
-    chain_loc = float(np.max([np.mean([abs(w[0, 1]), abs(w[1, 2]), abs(w[2, 3])]) for w in r.state_weights]))
-    assert chain_loc > 0.25 * chain_glob, f"state_weights TF->TF collapsed ({chain_loc} vs {chain_glob})"
-    st = m.assign_states(X[:50])
-    assert len(st) == 50 and set(st).issubset(set(r.state_names))
-
-    # 2. Labeled groupby cell-type regulons + state-targeted simulate_perturbation
-    m2 = nomos.Nomos(device="cpu", seed=42)
-    r2 = m2.fit(X, tf_names=genes[:T], gene_names=genes, groupby=labels, compute_fdr=False)
-    assert r2.state_names == ["TypeA", "TypeB"]
-    df_a = r2.cell_state_regulons("TypeA")
-    assert df_a.shape == (T, G)
-    chain_grp = np.mean([abs(df_a.iloc[0, 1]), abs(df_a.iloc[1, 2]), abs(df_a.iloc[2, 3])])
-    assert chain_grp > 0.5 * chain_glob
-    sh_a = m2.simulate_perturbation({"G0": 1.0}, state="TypeA")
-    assert sh_a.shape == (G,) and np.all(np.isfinite(sh_a.to_numpy()))
-
-
-def test_backed_sparse_h5ad_and_csc_and_fractional_counts(tmp_path):
-    """Backed sparse log1p h5ad, CSC->CSR parity, and fractional counts."""
-    import anndata as ad
-    import scipy.sparse as sp
-
-    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=600, n_genes=40, n_tfs=6, seed=9)
-    lib = np.maximum(Y.sum(axis=1, keepdims=True), 1.0)
-    X_log = sp.csr_matrix(np.log1p(Y * (1e4 / lib)).astype(np.float32))
-    adata = ad.AnnData(X=X_log, var=pd.DataFrame(index=genes))
-    p_h5 = tmp_path / "backed_log1p.h5ad"
-    adata.write_h5ad(p_h5)
-
-    # 1. Backed sparse h5ad + log1p must NOT crash at _canonical.py!
-    ab = ad.read_h5ad(p_h5, backed="r")
-    try:
-        r_mem = nomos.Nomos(device="cpu", seed=42).fit(adata, tf_names=tfs, compute_fdr=False)
-        r_bck = nomos.Nomos(device="cpu", seed=42).fit(ab, tf_names=tfs, compute_fdr=False)
-        np.testing.assert_allclose(r_bck.weights, r_mem.weights, atol=1e-5)
-    finally:
-        ab.file.close()
-
-    # 2. CSC matches CSR identically
-    r_csr = nomos.Nomos(device="cpu", seed=42).fit(sp.csr_matrix(Y), gene_names=genes, tf_names=tfs, compute_fdr=False)
-    r_csc = nomos.Nomos(device="cpu", seed=42).fit(sp.csc_matrix(Y), gene_names=genes, tf_names=tfs, compute_fdr=False)
-    np.testing.assert_allclose(r_csc.weights, r_csr.weights, atol=1e-6)
-
-    # 3. Fractional EM / SoupX counts (0 < kappa < 1) run cleanly with finite weights
-    rng = np.random.default_rng(9)
-    Y_frac = np.where(Y > 0, Y + rng.uniform(0.0, 0.25, size=Y.shape), 0.0).astype(np.float32)
-    r_fr = nomos.Nomos(device="cpu", seed=42).fit(Y_frac, gene_names=genes, tf_names=tfs, compute_fdr=False)
-    assert 0.0 < r_fr.diagnostics["kappa_shot"] < 1.0
-    assert float(np.corrcoef(r_fr.weights.ravel(), r_csr.weights.ravel())[0, 1]) > 0.90
-
-
-def test_t1_deconfounding_and_contractive_cyclic_flow():
-    """T=1 deconfounds shared non-TF factors and cyclic flow stays strictly contractive (rho < 1)."""
-    rng = np.random.default_rng(31)
-    # 1. T=1 with 5 strong shared non-TF confounders must shrink confounders (NOT psi=0!)
-    N, G = 2000, 150
-    H = rng.normal(size=(N, 5))
-    tf0 = rng.normal(size=(N, 1)) + H @ rng.normal(0, 0.4, size=(1, 5)).T
-    Zn = H @ rng.normal(0, 0.7, size=(G - 1, 5)).T + rng.normal(size=(N, G - 1))
-    Zn[:, :20] += 0.7 * tf0
-    X = np.hstack([tf0, Zn]).astype(np.float32)
-    r1 = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=[0], compute_fdr=False)
-    assert r1.diagnostics["K_conf"] >= 3
-    # True targets 1..20 must rank sharply above confounded non-targets 21..149!
-    true_w = np.mean(np.abs(r1.weights[0, 1:21]))
-    null_w = np.mean(np.abs(r1.weights[0, 21:]))
-    assert true_w > 3.0 * null_w, f"T=1 failed to separate true targets from confounders: {true_w} vs {null_w}"
-
-    # 2. Contractive cyclic flow at T=50 must NEVER produce spectral radius >= 1!
-    from nomos._solver import _cyclic_nongaussian_core
-    Z50 = (rng.gamma(1.5, 1.0, size=(2000, 50)) - 1.5).astype(np.float32)
-    W_cyc, lam_cyc = _cyclic_nongaussian_core(Z50, np.ones(50, dtype=bool), torch.device("cpu"), seed=42)
-    rho = float(np.max(np.abs(np.linalg.eigvals(W_cyc))))
-    assert rho < 1.0, f"cyclic flow returned unstable W with spectral radius {rho:.3f} >= 1!"
-
-
-def test_matrix_free_boundary_2048_2049_continuity():
-    """Exact materialized (G=2,048) vs matrix-free randomized-subspace (G=2,049) continuity."""
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    rng = np.random.default_rng(55)
-    N, T, G = 1500, 12, 2049
-    H = rng.normal(size=(N, 4)).astype(np.float32)
-    Zt = (rng.normal(size=(N, T)) + H @ rng.normal(0, 0.5, size=(T, 4)).T).astype(np.float32)
-    W_true = np.zeros((T, G - T), dtype=np.float32)
-    for t in range(T):
-        W_true[t, t * 20 : (t + 1) * 20] = 0.65
-    Zn = (Zt @ W_true + H @ rng.normal(0, 0.5, size=(G - T, 4)).T + rng.normal(size=(N, G - T))).astype(np.float32)
-    X = np.hstack([Zt, Zn])
-
-    r_ex = nomos.Nomos(device=dev, seed=42).fit(X[:, :2048], tf_names=list(range(T)), compute_fdr=True)
-    r_mf = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), compute_fdr=True)
-    corr_w = float(np.corrcoef(r_ex.weights.ravel(), r_mf.weights[:, :2048].ravel())[0, 1])
-    assert abs(r_ex.diagnostics["K_conf"] - r_mf.diagnostics["K_conf"]) <= 1
-    assert corr_w > 0.99, f"Matrix-free boundary cliff across G=2048->2049: corr={corr_w:.4f}"
-
-
-def test_batch_donor_downdate_perturbation_fusion_prior_mask_and_exact_ko():
-    """donor_key downdate, perturbation_key fusion, prior_mask, unit-invariant prior, and exact steady-state KO solve."""
-    rng = np.random.default_rng(88)
-    N, G, T = 1200, 60, 6
-    donors = np.repeat(np.arange(4), N // 4)
-    donor_eff = rng.normal(0, 2.5, size=(4, G))  # huge donor shift!
-    Zt = rng.normal(size=(N, T))
-    Zn = np.zeros((N, G - T))
-    Zn[:, :6] = 0.7 * Zt  # 1 true target per TF
-    Zn += rng.normal(size=(N, G - T))
-    X = (np.hstack([Zt, Zn]) + donor_eff[donors]).astype(np.float32)
-    genes = [f"G{i}" for i in range(G)]
-
-    # 1. Exact within-donor Gram downdate recovers true targets cleanly despite massive donor shifts
-    m_d = nomos.Nomos(device="cpu", seed=42)
-    r_d = m_d.fit(X, gene_names=genes, tf_names=genes[:T], donor_key=donors, compute_fdr=True)
-    diag_true = np.mean([abs(r_d.weights[t, T + t]) for t in range(T)])
-    off_null = np.mean([abs(r_d.weights[t, g]) for t in range(T) for g in range(T, G) if g != T + t])
-    assert diag_true > 5.0 * off_null
-
-    # 2. Unit-invariant prior (prior * 100.0 gives identical weights!) + hard prior_mask zeros disallowed edges
-    P = rng.uniform(0.0, 1.0, size=(T, G))
-    M = np.zeros((T, G), dtype=bool)
-    for t in range(T):
-        M[t, T + t] = True
-        M[t, T + ((t + 1) % T)] = True
-    r_p1 = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:T], donor_key=donors, prior=P, prior_mask=M, compute_fdr=True)
-    r_p100 = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:T], donor_key=donors, prior=P * 100.0, prior_mask=M, compute_fdr=True)
-    np.testing.assert_allclose(r_p1.weights, r_p100.weights, atol=1e-6)
-    assert np.all(r_p1.weights[~M] == 0.0) and np.all(~r_p1.selected[~M])
-
-    # 3. Exact clamped steady-state solve matches 100-step discrete propagation to < 1e-5!
-    s_exact = m_d.simulate_perturbation({"G0": -1.5}, n_steps=None, as_series=False)
-    s_100 = m_d.simulate_perturbation({"G0": -1.5}, n_steps=100, as_series=False)
-    np.testing.assert_allclose(s_exact, s_100, atol=1e-5)
-
-    # 4. Interventional perturbation_key fusion lifts perturbed TF's true target strongly!
-    X_ctrl = rng.normal(size=(600, G)).astype(np.float32)
-    X_pert = rng.normal(size=(80, G)).astype(np.float32)
-    X_pert[:, 0] -= 2.5   # CRISPRi knockdown of G0
-    X_pert[:, 15] -= 2.0  # downstream target G15 drops strongly under G0 KD
-    X_all = np.vstack([X_ctrl, X_pert])
-    p_lbl = np.array(["NT"] * 600 + ["G0"] * 80)
-    r_int = nomos.Nomos(device="cpu", seed=42).fit(
-        X_all, gene_names=genes, tf_names=genes[:T], perturbation_key=p_lbl, control_label="NT", compute_fdr=False
-    )
-    assert r_int.weights[0, 15] > 0.05 and int(np.argmax(np.abs(r_int.weights[0]))) == 15
-
-
-def test_fast_regulons_lowrank_propagator_and_multithread_cpu_cholesky():
-    """Vectorized regulons(), low-rank (G x T) propagator, and multi-thread CPU ridge solve."""
-    import time as _time
-    rng = np.random.default_rng(12)
-    # 1. Multi-thread CPU Cholesky at T=200 must complete fast without hanging (SPD Cholesky)
-    X = rng.normal(size=(800, 260)).astype(np.float32)
-    X[:, 200:] += 0.5 * X[:, :60]
-    m = nomos.Nomos(device="cpu", seed=42)
-    res = m.fit(X, tf_names=list(range(200)), compute_fdr=False)
-    assert res.weights.shape == (200, 260) and np.all(np.isfinite(res.weights))
-    # 2. Low-rank (G x T) propagator shape (NOT G x G!)
-    A_cols, A_tt = m._prep_propagator()
-    assert A_cols.shape == (260, 200) and A_tt.shape == (200, 200)
-    # 3. Vectorized regulons() speed & exactness on T=100 x G=2,000
-    W_big = rng.normal(size=(100, 2000)).astype(np.float32)
-    r_big = nomos.GRNResult(weights=W_big, tf_names=[f"G{i}" for i in range(100)], gene_names=[f"G{i}" for i in range(2000)])
-    t0 = _time.perf_counter()
-    df_top = r_big.regulons(fdr=None, top_k=500)
-    dt = _time.perf_counter() - t0
-    assert len(df_top) == 500 and dt < 0.5, f"regulons() too slow: {dt:.2f}s"
-    assert df_top["abs_weight"].is_monotonic_decreasing
-
-
-def test_perturbation_fusion_continuous_under_weak_and_noisy_guides():
-    """Verify perturbation_key fusion never blows up or flips signs when on-target TF shift is tiny or pure noise."""
-    rng = np.random.default_rng(202)
-    N_ctrl, N_pert, G, T = 800, 100, 40, 6
-    genes = [f"G{i}" for i in range(G)]
-    X_ctrl = rng.normal(size=(N_ctrl, G)).astype(np.float32)
-    r_ctrl = nomos.Nomos(device="cpu", seed=42).fit(X_ctrl, gene_names=genes, tf_names=genes[:T], compute_fdr=False)
-    for tf_shift in [-0.01, 0.0, 0.003]:
-        X_pert = rng.normal(size=(N_pert, G)).astype(np.float32)
-        X_pert[:, 0] += tf_shift
-        X_pert[:, 15] -= 2.0
-        X_all = np.vstack([X_ctrl, X_pert])
-        p_lbl = np.array(["NT"] * N_ctrl + ["G0"] * N_pert)
-        m = nomos.Nomos(device="cpu", seed=42)
-        r = m.fit(X_all, gene_names=genes, tf_names=genes[:T], perturbation_key=p_lbl, control_label="NT", compute_fdr=False)
-        # No blowup or sign-flip: noisy guide (|t_tf| < 3) leaves weights identical to observational controls!
-        np.testing.assert_allclose(r.weights, r_ctrl.weights, atol=1e-6)
-        sh = m.simulate_perturbation({"G0": 1.0}, as_series=False)
-        assert float(np.max(np.abs(sh))) < 5.0
-
-
-def test_matrix_free_adaptive_rank_doubling_above_128_factors():
-    """Verify matrix-free randomized subspace auto-expands rank 128 -> 256 when > 128 hidden factors exist."""
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    rng = np.random.default_rng(303)
-    N, G, T, K_true = 4000, 2100, 12, 135
-    H = rng.normal(size=(N, K_true)).astype(np.float32)
-    L_n = rng.normal(0, 0.35, size=(G - T, K_true)).astype(np.float32)
-    L_t = rng.normal(0, 0.35, size=(T, K_true)).astype(np.float32)
-    Zt = (rng.normal(size=(N, T)).astype(np.float32) + H @ L_t.T)
-    Zn = (H @ L_n.T + rng.normal(size=(N, G - T)).astype(np.float32))
-    for t in range(T):
-        Zn[:, t * 10 : (t + 1) * 10] += 0.8 * Zt[:, [t]]
-    X = np.hstack([Zt, Zn])
-    r = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), compute_fdr=False)
-    assert r.diagnostics["K_conf"] > 128, f"Matrix-free rank failed to expand past 128: K_conf={r.diagnostics['K_conf']}"
-
-
-def test_donor_key_split_half_parity_across_2048_2049():
-    """Verify donor_key/batch_key split-half centering is identical across materialized (G=2048) and matrix-free (G=2049)."""
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    rng = np.random.default_rng(404)
-    N, T, G, D = 2400, 10, 2049, 8
-    donors = np.repeat(np.arange(D), N // D)
-    donor_eff = rng.normal(0, 1.8, size=(D, G)).astype(np.float32)
-    Zt = rng.normal(size=(N, T)).astype(np.float32)
-    Zn = rng.normal(size=(N, G - T)).astype(np.float32)
-    for t in range(T):
-        Zn[:, t * 8 : (t + 1) * 8] += 0.75 * Zt[:, [t]]
-    X = np.hstack([Zt, Zn]) + donor_eff[donors]
-    r_ex = nomos.Nomos(device=dev, seed=42).fit(X[:, :2048], tf_names=list(range(T)), donor_key=donors, compute_fdr=True)
-    r_mf = nomos.Nomos(device=dev, seed=42).fit(X, tf_names=list(range(T)), donor_key=donors, compute_fdr=True)
-    sel_ex = r_ex.selected
-    sel_mf = r_mf.selected[:, :2048]
-    jacc = float((sel_ex & sel_mf).sum() / max((sel_ex | sel_mf).sum(), 1))
-    q_corr = float(np.corrcoef(r_ex.qvalues.ravel(), r_mf.qvalues[:, :2048].ravel())[0, 1])
-    assert jacc >= 0.98, f"donor_key 2048->2049 Jaccard drop: {jacc:.4f}"
-    assert q_corr >= 0.99, f"donor_key 2048->2049 q-value corr drop: {q_corr:.4f}"
-
-
-def test_weighted_mirror_ebh_consistency_and_correlated_prior_fdr():
-    """Regression: pre-threshold mirror weighting keeps selected == (qvalues <= alpha) and controls FDP under correlated priors."""
-    from nomos._canonical import mirror_fdr_ebh
-    rng = np.random.default_rng(7)
-    fdps = []
-    for _ in range(30):
-        T, G = 10, 500
-        W1 = rng.normal(0.0, 1.0, size=(T, G))
-        W2 = rng.normal(0.0, 1.0, size=(T, G))
-        is_true = np.zeros((T, G), dtype=bool)
-        is_true[0, 10:40] = True
-        W1[is_true] += 4.0
-        W2[is_true] += 4.0
-        prior = np.full((T, G), 0.01, dtype=np.float64)
-        prior[0, 10:110] = 100.0  # shared high prior across 30 true + 70 null
-        out = mirror_fdr_ebh(W1, W2, np.arange(T), prior_weights=prior, alpha=0.05)
-        sel = out["selected"]
-        np.testing.assert_array_equal(sel, out["qvalues"] <= 0.05)
-        if sel.sum() > 0:
-            fdps.append(float((sel & ~is_true).sum()) / float(sel.sum()))
-        else:
-            fdps.append(0.0)
-    assert float(np.mean(fdps)) <= 0.10, f"Inflated mean FDP under correlated prior: {np.mean(fdps):.4f}"
-
-
-def test_smooth_contractive_W_contracts_skew_symmetric_cycle():
-    """Regression: zero-row-sum skew-symmetric cycle must be strictly contracted (sigma_max < 1.0)."""
-    from nomos._solver import _smooth_contractive_W
-    W_skew = torch.tensor([[0.0, 2.0, -2.0], [-2.0, 0.0, 2.0], [2.0, -2.0, 0.0]], dtype=torch.float32)
-    off = 1.0 - torch.eye(3)
-    W_eff = _smooth_contractive_W(W_skew, off)
-    smax = float(torch.linalg.svdvals(W_eff).max().item())
-    assert smax < 1.0, f"Skew-symmetric cycle not contracted: sigma_max={smax:.4f}"
-
-
-def test_velocity_operator_zero_diagonal_under_ties_and_affine_slope():
-    """Regression: centered leave-self-out velocity operator has strictly zero diagonal even under exact ties."""
-    from nomos._solver import _build_sparse_velocity_operator
-    rng = np.random.default_rng(13)
-    Nv = 400
-    pt = np.sort(rng.beta(0.5, 2.0, size=Nv))
-    pt[:20] = 0.0
-    coords = pt[:, None].astype(np.float32)
-    L = _build_sparse_velocity_operator(coords, pt, torch.device("cpu"))
-    assert float(np.max(np.abs(L.diagonal()))) == 0.0
-    assert float(np.max(np.abs(np.asarray(L.sum(axis=1)).ravel()))) < 1e-4
-    # On a pure linear ramp Z = 3*t + 1 away from ties, L @ Z recovers slope ~3.0
-    slope = L @ (3.0 * pt + 1.0)
-    assert abs(float(np.median(slope[40:-40])) - 3.0) < 0.05
-
-
-def test_prior_mask_enforced_inside_regression():
-    """Regression: a collinear TF excluded by prior_mask must not steal weight from the allowed TF."""
-    rng = np.random.default_rng(29)
-    N, G, T = 2000, 30, 6
-    Zt = rng.normal(size=(N, T))
-    Zt[:, 1] = 0.99 * Zt[:, 0] + np.sqrt(1.0 - 0.99 ** 2) * rng.normal(size=N)  # near-duplicate of TF0
-    Zn = rng.normal(size=(N, G - T))
-    Zn[:, 0] += 1.0 * Zt[:, 0]
-    X = np.hstack([Zt, Zn]).astype(np.float32)
-    mask = np.ones((T, G), dtype=bool)
-    mask[1, T] = False  # disallow TF1 -> G6
-    r_masked = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(T)), prior_mask=mask, compute_fdr=False)
-    r_unmasked = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(T)), compute_fdr=False)
-    assert r_masked.weights[1, T] == 0.0
-    # When TF1 is excluded inside ridge, TF0 recovers the full effect (~2x larger than when split with TF1)
-    assert r_masked.weights[0, T] > 1.4 * r_unmasked.weights[0, T]
-
-    # The inferred states use different local weights. Only target T is restricted.
-    masked = np.stack(r_masked.state_weights)
-    full = np.stack(r_unmasked.state_weights)
-    assert len(masked) > 1
-    assert np.all(masked[:, 1, T] == 0)
-    assert not np.allclose(masked[:, 0, T], full[:, 0, T])
-    np.testing.assert_allclose(masked[:, :, T + 1:], full[:, :, T + 1:], atol=1e-5)
-
-
-def test_grouped_regulons_ignore_excluded_predictor():
-    rng = np.random.default_rng(31)
-    a, y, noise = rng.normal(size=(3, 800))
-    y += 0.5 * a
-    excluded = a + y + 0.4 * noise
-    mask = np.zeros((2, 3), dtype=bool)
-    mask[0, 2] = True
-    groups = np.repeat(["A", "B"], 400)
-
-    def fit(z):
-        x = np.column_stack([a, z, y]).astype(np.float32)
-        result = nomos.Nomos(device="cpu", seed=0).fit(
-            x, tf_names=[0, 1], prior_mask=mask, groupby=groups, compute_fdr=False,
-        )
-        assert result.state_names == ["A", "B"]
-        return np.stack(result.state_weights)
-
-    # Only the excluded predictor changes. The allowed predictor and target stay fixed.
-    observed = fit(excluded)
-    shuffled = fit(rng.permutation(excluded))
-    assert np.all(observed[:, ~mask] == 0)
-    np.testing.assert_allclose(observed, shuffled, atol=1e-5)
-    assert np.all(observed[:, 0, 2] > 0)
-
-
-def test_mutilated_sem_cascade_separation_and_no_double_propagation():
-    """Regression: mutilated-SEM fusion isolates direct C->D edge and keeps indirect A->D near zero under do(A, C=0)."""
+def test_undetected_and_constant_column_padding_invariance():
+    """Verify appending all-zero or constant-1000 columns leaves weights, FDR, cell_activity, and assign_states invariant."""
     rng = np.random.default_rng(23)
-    G, T = 35, 5
-    genes = [f"G{i}" for i in range(G)]
+    n, g, t = 400, 30, 5
+    z = rng.normal(size=(n, t))
+    W_true = np.zeros((t, g))
+    W_true[0, 5:10] = 1.2
+    X_base = np.zeros((n, g), dtype=np.float64)
+    X_base[:, :t] = z
+    X_base[:, t:] = z @ W_true[:, t:] + 0.5 * rng.normal(size=(n, g - t))
+    X_pos = np.exp(0.4 * X_base)
+    X_zero = np.hstack([X_pos, np.zeros((n, 200), dtype=np.float64)])
+    X_const = np.hstack([X_pos, np.full((n, 200), 1000.0, dtype=np.float64)])
 
-    def sim(n, clamp=None):
-        eps = rng.normal(size=(n, G))
-        Z = eps.copy()
-        if clamp and 0 in clamp:
-            Z[:, 0] = clamp[0] + 0.3 * eps[:, 0]
-        Z[:, 1] = 0.8 * Z[:, 0] + eps[:, 1]
-        if clamp and 1 in clamp:
-            Z[:, 1] = clamp[1] + 0.3 * eps[:, 1]
-        Z[:, 2] = 0.8 * Z[:, 1] + eps[:, 2]
-        if clamp and 2 in clamp:
-            Z[:, 2] = clamp[2] + 0.3 * eps[:, 2]
-        Z[:, 10] = 0.8 * Z[:, 2] + eps[:, 10]
-        return Z.astype(np.float32)
+    m_base = Nomos(device="cpu")
+    r_base = m_base.fit(X_pos, tf_names=list(range(t)), compute_fdr=True)
+    m_zero = Nomos(device="cpu")
+    r_zero = m_zero.fit(X_zero, tf_names=list(range(t)), compute_fdr=True)
+    m_const = Nomos(device="cpu")
+    r_const = m_const.fit(X_const, tf_names=list(range(t)), compute_fdr=True)
 
-    X_all = np.vstack([sim(800), sim(150, {0: -3.0}), sim(150, {1: -3.0}), sim(150, {2: -3.0})])
-    pl = np.array(["NT"] * 800 + ["G0"] * 150 + ["G1"] * 150 + ["G2"] * 150)
-    m = nomos.Nomos(device="cpu", seed=42)
-    r = m.fit(X_all, gene_names=genes, tf_names=genes[:T], perturbation_key=pl, control_label="NT", compute_fdr=False)
-    assert abs(r.weights[2, 10]) > 10.0 * max(abs(r.weights[0, 10]), 1e-6)
-    sh = m.simulate_perturbation({"G0": -3.0, "G2": 0.0})
-    assert abs(float(sh["G10"])) < 0.45, f"Indirect A->D leaked under do(A=-3, C=0): {sh['G10']:.3f}"
+    assert np.allclose(r_base.weights, r_zero.weights[:, :g], atol=1e-11)
+    assert np.allclose(r_base.weights, r_const.weights[:, :g], atol=1e-11)
+    assert np.array_equal(r_base.selected, r_zero.selected[:, :g])
+    assert np.array_equal(r_base.selected, r_const.selected[:, :g])
 
-
-def test_batch_stratified_interventional_fusion_and_combinatorial_label():
-    """Regression: Mantel-Haenszel batch stratification cancels imbalanced batch shifts in perturbation_key fusion."""
-    rng = np.random.default_rng(37)
-    G, T = 30, 5
-    genes = [f"G{i}" for i in range(G)]
-    # Batch 0 and Batch 1 differ by +5.0 on a spurious gene G12
-    X_c0 = rng.normal(size=(400, G)); X_c0[:, 12] += 5.0
-    X_c1 = rng.normal(size=(400, G))
-    # Perturbation G0+G1 is run exclusively in Batch 1 (where G12 is 5.0 lower than Batch 0!)
-    X_p1 = rng.normal(size=(120, G))
-    X_p1[:, 0] -= 3.0; X_p1[:, 1] -= 3.0; X_p1[:, 15] -= 2.5
-    X_all = np.vstack([X_c0, X_c1, X_p1]).astype(np.float32)
-    pl = np.array(["NT"] * 800 + ["G0+G1"] * 120)
-    bl = np.array(["B0"] * 400 + ["B1"] * 400 + ["B1"] * 120)
-    r = nomos.Nomos(device="cpu", seed=42).fit(
-        X_all, gene_names=genes, tf_names=genes[:T], perturbation_key=pl, control_label="NT", batch_key=bl, compute_fdr=False
-    )
-    # Spurious batch-confounded gene G12 must stay near zero while true target G15 is recovered strongly
-    assert abs(r.weights[0, 15]) > 5.0 * max(abs(r.weights[0, 12]), 1e-6)
-    assert abs(r.weights[0, 12]) < 0.05
+    act_base = m_base.cell_activity(X_pos).to_numpy()
+    act_const = m_const.cell_activity(X_const).to_numpy()
+    assert np.allclose(act_base, act_const, atol=1e-6)
 
 
-def test_smooth_contractive_W_certified_bound_on_random_and_adversarial():
-    """Regression: _smooth_contractive_W certifies ||W_eff||_2 < 1 on random, symmetric, and degenerate matrices."""
-    from nomos._solver import _smooth_contractive_W
-    torch.manual_seed(0)
-    for T in (3, 50, 200):
-        W = torch.randn((T, T), dtype=torch.float32) * 0.5
-        W_sym = 0.5 * (W + W.T)
-        off = 1.0 - torch.eye(T)
-        for mat in (W, W_sym):
-            W_eff = _smooth_contractive_W(mat, off)
-            smax = float(torch.linalg.svdvals(W_eff).max().item())
-            assert smax < 1.0, f"T={T}: ||W_eff||_2={smax:.6f} >= 1.0"
-            sign, _ = torch.linalg.slogdet(torch.eye(T) - W_eff.T)
-            assert float(sign.item()) > 0.0
-    # Zero and degenerate matrices must produce finite gradients
-    W_z = torch.zeros((5, 5), dtype=torch.float32, requires_grad=True)
-    loss = _smooth_contractive_W(W_z, 1.0 - torch.eye(5)).pow(2).sum()
-    loss.backward()
-    assert torch.isfinite(W_z.grad).all()
+def test_tied_row_total_permutation_invariance():
+    """Verify exact row-shuffle invariance even when N > 2,048 and >90% of integer rows share identical totals."""
+    rng = np.random.default_rng(31)
+    n, g, t = 2300, 40, 6
+    base = rng.poisson(0.5, size=(n, g)).astype(np.float32)
+    # Create strong regulated signal on TF0 -> genes 6..10
+    base[:, 6:11] += rng.poisson(1.5 * base[:, 0:1])
+    perm = rng.permutation(n)
+
+    r1 = Nomos(device="cpu").fit(base, tf_names=list(range(t)), compute_fdr=True)
+    r2 = Nomos(device="cpu").fit(base[perm], tf_names=list(range(t)), compute_fdr=True)
+    assert float(np.max(np.abs(r1.weights - r2.weights))) < 1e-10
+    assert int((r1.selected != r2.selected).sum()) == 0
 
 
-def test_map_mutilated_sem_unperturbed_tf_matches_bruteforce_schur():
-    """Regression: _map_mutilated_sem_update applies exact self-excluded MAP to unperturbed TF target columns."""
-    from nomos._solver import _map_mutilated_sem_update
-    rng = np.random.default_rng(123)
-    T, G, P = 6, 10, 4
-    tf_idx = np.arange(T, dtype=int)
-    W_obs = rng.normal(0.0, 0.2, size=(T, G))
-    np.fill_diagonal(W_obs[:, :T], 0.0)
-    Xw = rng.normal(0.0, 2.0, size=(P, T))
-    Yw = np.zeros((P, G))
-    Yw[:, :T] = Xw  # exact self-identity for unperturbed TF targets
-    Yw[:, T:] = Xw @ W_obs[:, T:] + rng.normal(0.0, 0.5, size=(P, G - T))
-    # Only TF 0 and TF 1 are perturbed; TFs 2..5 are unperturbed!
-    s_pos = [[0], [1], [0], [1]]
-    W_out = _map_mutilated_sem_update(W_obs, list(Xw), list(Yw), tf_idx, s_pos)
-    for g in range(2, T):
-        keep = [k for k in range(T) if k != g]
-        Xk = Xw[:, keep]
-        rk = Yw[:, g] - Xk @ W_obs[keep, g]
-        expected = W_obs[keep, g] + np.linalg.solve(Xk.T @ Xk + np.eye(T - 1), Xk.T @ rk)
-        np.testing.assert_allclose(W_out[keep, g], expected, atol=1e-12)
-        assert W_out[g, g] == 0.0
+def test_prior_mask_preconditioning_collider_isolation():
+    """Verify collider TF excluded by prior_mask never flips the sign of an allowed TF->target edge."""
+    rng = np.random.default_rng(41)
+    n = 1500
+    x = rng.normal(size=n)
+    y = 0.65 * x + 0.75 * rng.normal(size=n)
+    c = 0.85 * x + 0.85 * y + 0.25 * rng.normal(size=n)
+    bg = rng.normal(size=(n, 30))
+    X = np.column_stack([x, c, y, bg])
+    pm = np.ones((2, X.shape[1]), dtype=bool)
+    pm[1, 2] = False  # Exclude collider TF1 from regulating target Y (col 2)
+
+    r_glob = Nomos(device="cpu").fit(X, tf_names=[0, 1], prior_mask=pm, compute_fdr=True)
+    assert float(r_glob.weights[0, 2]) > 0.0, f"Masked collider flipped global sign: {r_glob.weights[0, 2]}"
+    assert bool(r_glob.selected[0, 2])
+
+    grp = np.array(["A"] * (n // 2) + ["B"] * (n - n // 2))
+    r_grp = Nomos(device="cpu").fit(X, tf_names=[0, 1], prior_mask=pm, groupby=grp, compute_fdr=False)
+    for sw in r_grp.state_weights:
+        assert float(sw[0, 2]) > 0.0, f"Masked collider flipped groupby sign: {sw[0, 2]}"
 
 
-def test_batch_key_within_batch_exposure_prevents_depth_collider():
-    """Regression: batch_key must estimate exposure shrinkage within-batch to prevent between-batch depth colliders."""
-    from nomos._canonical import StreamingCanonicalTransform
-
-    rng = np.random.default_rng(10)
-    N, G, T, D = 2400, 180, 14, 12
-    batches = np.repeat(np.arange(D), N // D)
-    base_mu = np.exp(rng.normal(-1.0, 1.1, size=(1, G)))
-    b_depth = np.exp(rng.normal(0.0, 0.8, size=D))
-    lib_within = np.exp(rng.normal(0.0, 0.5, size=(N, 1)))
-    # Non-TF genes scale with total depth; TFs share between-batch depth shifts only (null within each batch)
-    lam_tf = b_depth[batches, None] * base_mu[:, :T]
-    lam_ntf = b_depth[batches, None] * lib_within * base_mu[:, T:]
-    Y = np.hstack([
-        rng.negative_binomial(2.0, 2.0 / (2.0 + lam_tf)),
-        rng.negative_binomial(2.0, 2.0 / (2.0 + lam_ntf)),
-    ]).astype(np.float32)
-
-    # Brute-force per-batch demeaned OLS reference check for exact within-batch js_b
-    tr_cpu = StreamingCanonicalTransform(seed=42).fit(Y, tf_indices=np.arange(T), device=torch.device("cpu"), batch_ids=batches, n_batches=D)
-    Y64 = Y.astype(np.float64)
-    lp = np.maximum(Y64[:, tr_cpu.pool_mask].sum(axis=1, keepdims=True), 1.0)
-    lgo = np.maximum(lp - Y64 * tr_cpu.pool_mask[None, :], 1.0)
-    ell_g = np.exp(tr_cpu.rho_lib * (np.log(lgo) - tr_cpu.med_log_lgo[None, :]))
-    Y_dm = Y64.copy()
-    E_dm = ell_g.copy()
-    for b in range(D):
-        mb = batches == b
-        Y_dm[mb] -= Y_dm[mb].mean(axis=0, keepdims=True)
-        E_dm[mb] -= E_dm[mb].mean(axis=0, keepdims=True)
-    ev = (E_dm ** 2).sum(axis=0)
-    cv = (Y_dm * E_dm).sum(axis=0)
-    yv = (Y_dm ** 2).sum(axis=0)
-    b_ref = np.where(ev > 1e-8, np.maximum(cv / np.maximum(ev, 1e-8), 0.0), 0.0)
-    rss_ref = np.maximum(yv - 2.0 * b_ref * cv + (b_ref ** 2) * ev, 1e-12)
-    se_ref = np.sqrt((rss_ref / float(N - D - 1)) / np.maximum(ev, 1e-8))
-    t_ref = np.where((ev > 1e-8) & (se_ref > 1e-12), b_ref / np.maximum(se_ref, 1e-12), 0.0)
-    js_ref = np.clip(1.0 - 9.0 / np.maximum(t_ref ** 2, 1e-12), 0.0, 1.0)
-    np.testing.assert_allclose(tr_cpu.js_b, js_ref, atol=1e-10)
-    if torch.cuda.is_available():
-        tr_gpu = StreamingCanonicalTransform(seed=42).fit(Y, tf_indices=np.arange(T), device=torch.device("cuda"), batch_ids=batches, n_batches=D)
-        np.testing.assert_allclose(tr_gpu.js_b, tr_cpu.js_b, atol=1e-5)
-
-    m = nomos.Nomos(device="cpu", seed=42)
-    r = m.fit(Y, tf_names=list(range(T)), batch_key=batches.reshape(-1, 1), compute_fdr=True, fdr_alpha=0.05)
-    tf_js_med = float(np.median(m._internal_["transform"].js_b[:T]))
-    ntf_js_med = float(np.median(m._internal_["transform"].js_b[T:]))
-    assert tf_js_med < 0.1, f"Between-batch depth leaked into TF exposure shrinkage: median js_b={tf_js_med:.3f}"
-    assert ntf_js_med > 0.7, f"Within-batch non-TF exposure shrinkage lost: median js_b={ntf_js_med:.3f}"
-    assert int(r.selected.sum()) == 0, f"Exposure collider called {int(r.selected.sum())} false null edges"
-    assert r.diagnostics["R_epi"] == 0
-    assert float(np.max(np.abs(r.weights[:, :T]))) < 0.05
+def test_benchmark_scaling_diagnostics_keys():
+    """Verify diagnostics contract and that benchmarks/benchmark_scaling.py references only valid keys."""
+    rng = np.random.default_rng(53)
+    X = rng.poisson(1.5, size=(120, 25)).astype(np.float32)
+    res = Nomos(device="cpu").fit(X, tf_names=[0, 1, 2], compute_fdr=True)
+    for k in ("f_mp", "f_raw", "f_eff", "dim", "c_link", "M_states", "time_s"):
+        assert k in res.diagnostics, f"Missing diagnostic key {k}"
 
 
-def test_batch_key_centers_cyclic_flow_on_donor_shifts():
-    """Regression: Pass 3 cyclic non-Gaussian flow must remove per-batch means when donor_key/batch_key is passed."""
-    rng = np.random.default_rng(42)
-    N, G, T, D = 2400, 100, 12, 6
-    donors = np.repeat(np.arange(D), N // D)
-    B = np.zeros((G, G))
-    for u, v in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (6, 7), (7, 8), (8, 9), (1, 0)]:
-        B[v, u] = 0.55 if (u, v) != (1, 0) else -0.55
-    for t in range(T):
-        tgts = rng.choice(np.arange(T, G), size=6, replace=False)
-        B[tgts, t] = rng.choice([-1.0, 1.0], size=6) * 0.65
-    eps = (rng.gamma(1.3, 1.0, size=(N, G)) - 1.3) / np.sqrt(1.3)
-    X_clean = (eps @ np.linalg.inv(np.eye(G) - B).T).astype(np.float32)
-    d_shift = (np.exp(rng.normal(0.0, 1.1, size=(D, 2))) @ rng.normal(0.0, 2.5, size=(G, 2)).T).astype(np.float32)
-    X_donor = (X_clean + d_shift[donors]).astype(np.float32)
+def test_perturbation_spectral_radius_strictly_monotone():
+    """Verify simulate_perturbation TF-TF contraction is strictly monotone across spectral radii (no 0.95 drop)."""
+    vals = []
+    for b in (0.960, 0.970, 0.975, 0.990, 1.030):
+        rng = np.random.default_rng(0)
+        n, nt, g = 800, 300, 20
+        C = rng.normal(size=(n, g))
+        P = rng.normal(size=(nt, g))
+        Q = rng.normal(size=(nt, g))
+        P[:, 0] += 4.0
+        P[:, 1] += 4.0 * b
+        P[:, 2] += 3.2 * b
+        Q[:, 1] += 4.0
+        Q[:, 0] += 4.0 * b
+        Q[:, 2] += 3.2
+        X = np.vstack([C, P, Q])
+        lab = np.array(["control"] * n + ["G0"] * nt + ["G1"] * nt)
+        m = Nomos(device="cpu")
+        m.fit(X, tf_names=["G0", "G1"], perturbation_key=lab, control_label="control", compute_fdr=False)
+        vals.append(float(m.simulate_perturbation({"G0": 1.0})["G1"]))
+    for i in range(len(vals) - 1):
+        assert vals[i + 1] > vals[i], f"Non-monotone perturbation response across radii: {vals}"
 
-    r_donor = nomos.Nomos(device="cpu", seed=42).fit(X_donor, tf_names=list(range(T)), donor_key=donors, compute_fdr=False)
-    true_dir = [(1, 2), (2, 3), (3, 4), (4, 5), (6, 7), (7, 8), (8, 9)]
-    dir_acc = float(np.mean([1.0 if abs(r_donor.weights[u, v]) > abs(r_donor.weights[v, u]) else 0.0 for u, v in true_dir]))
-    assert dir_acc >= 0.85, f"Donor shifts degraded cyclic TF->TF dir_acc to {dir_acc:.3f}"
-    assert r_donor.weights[0, 1] > 0.05 and r_donor.weights[1, 0] < -0.05
 
-
-def test_batch_key_centers_epistasis_rollout_cloud():
-    """Regression: Z_log_cloud must be batch-centered to match _fit_cv_epistasis_chunked during simulate_perturbation()."""
+def test_unified_no_8000_gene_switch_continuity():
+    """Verify continuous single-equation behavior across G=7,999 -> 8,001 with zero branch jump."""
     rng = np.random.default_rng(7)
-    N, G, T, D = 2000, 80, 10, 4
-    donors = np.repeat(np.arange(D), N // D)
-    genes = [f"G{i}" for i in range(G)]
-    Z0 = rng.normal(size=(N, G))
-    Z0[:, 10:25] += (2.5 * np.tanh(Z0[:, 0]) * np.tanh(Z0[:, 1]))[:, None]
-    X_clean = Z0.astype(np.float32)
-    d_eff = np.zeros((D, G), dtype=np.float32)
-    d_eff[0, :T] = 5.0; d_eff[1, :T] = -5.0; d_eff[2, :T] = 3.0; d_eff[3, :T] = -3.0
-    X_shift = X_clean + d_eff[donors]
-
-    m_c = nomos.Nomos(device="cpu", seed=42)
-    m_c.fit(X_clean, gene_names=genes, tf_names=genes[:T], donor_key=donors, compute_fdr=False)
-    s_c = m_c.simulate_perturbation({"G0": 1.5, "G1": 1.5}, as_series=False)
-
-    m_s = nomos.Nomos(device="cpu", seed=42)
-    m_s.fit(X_shift, gene_names=genes, tf_names=genes[:T], donor_key=donors, compute_fdr=False)
-    s_s = m_s.simulate_perturbation({"G0": 1.5, "G1": 1.5}, as_series=False)
-
-    assert float(np.mean(s_s[10:25])) > 0.30, (
-        f"Un-centered Z_log_cloud collapsed epistasis shift: {np.mean(s_s[10:25]):.4f} vs {np.mean(s_c[10:25]):.4f}"
-    )
-    assert float(np.corrcoef(s_c, s_s)[0, 1]) > 0.80, (
-        f"Epistasis rollout correlation degraded under donor shifts: {float(np.corrcoef(s_c, s_s)[0, 1]):.4f}"
-    )
-
-    # Exact batch-centering identity on raw integer counts (kappa == 1.0)
-    Y_cnt = rng.poisson(np.exp(np.clip(0.5 * Z0[:400] + 1.0 * (donors[:400, None] == 0), -3, 3))).astype(np.float32)
-    m_cnt = nomos.Nomos(device="cpu", seed=42)
-    m_cnt.fit(Y_cnt, gene_names=genes, tf_names=genes[:T], donor_key=donors[:400], compute_fdr=False)
-    # Since N=400 <= 512, Z_log_cloud holds all 400 cells and each donor's column mean is identically 0
-    for d in range(D):
-        md = donors[:400] == d
-        if np.any(md):
-            assert float(np.max(np.abs(m_cnt._internal_["Z_log_cloud"][md].mean(axis=0)))) < 1e-5
+    n, t = 240, 12
+    X_core = rng.poisson(1.8, size=(n, 200)).astype(np.float32)
+    X_core[:, 20:30] += rng.poisson(1.5, size=(n, 10)).astype(np.float32) * (X_core[:, [0]] > 1)
+    X_pad = np.zeros((n, 7805), dtype=np.float32)
+    X_pad[:, :7801] = rng.poisson(0.08, size=(n, 7801)).astype(np.float32)
+    X7999 = np.hstack([X_core, X_pad[:, :7799]])
+    X8001 = np.hstack([X_core, X_pad[:, :7801]])
+    r1 = Nomos(device="auto").fit(X7999, tf_names=list(range(t)), compute_fdr=True)
+    r2 = Nomos(device="auto").fit(X8001, tf_names=list(range(t)), compute_fdr=True)
+    corr = float(np.corrcoef(r1.weights[:, :200].ravel(), r2.weights[:, :200].ravel())[0, 1])
+    assert corr > 0.995, f"Discontinuity across G=7999->8001: corr={corr}"
 
 
-def test_single_batch_key_preserves_mirror_ebh():
-    """Regression: a 1-batch batch_key falls back to cell split-half Mirror e-BH instead of returning qvalues=None."""
-    rng = np.random.default_rng(19)
-    X = rng.normal(size=(400, 40)).astype(np.float32)
-    r_b1 = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(6)), batch_key=np.zeros(400, dtype=int), compute_fdr=True)
-    assert r_b1.qvalues is not None and r_b1.selected is not None
-    assert int(r_b1.selected.sum()) == 0
-    # Explicit 1-group split_key still warns and returns qvalues=None
-    with pytest.warns(UserWarning, match="Split-half Mirror e-BH"):
-        r_s1 = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(6)), split_key=np.zeros(400, dtype=int), compute_fdr=True)
-    assert r_s1.qvalues is None and r_s1.selected is None
+def test_single_factor_hidden_confounder_zero_fp():
+    """Verify 1-factor hidden confounder across loadings (0.20 & 0.40, Gaussian + Poisson) produces 0 FP while keeping true regulons."""
+    for load in (0.20, 0.40):
+        rng = np.random.default_rng(0)
+        n = 3000
+        u = rng.normal(size=n)
+        X_conf = rng.normal(size=(n, 200)) * 0.6
+        X_conf[:, 0] += load * u
+        X_conf[:, 20:80] += 0.80 * u[:, None]
+        r_conf = Nomos(device="cpu").fit(X_conf, tf_names=list(range(20)), compute_fdr=True)
+        assert int(r_conf.selected[0, 20:80].sum()) == 0, f"Gaussian load={load} FPs: {int(r_conf.selected[0, 20:80].sum())}"
+
+    rng_c = np.random.default_rng(100)
+    u_c = rng_c.normal(size=3000)
+    eta = np.zeros((3000, 200))
+    eta[:, 0] += 0.40 * u_c
+    eta[:, 20:80] += 0.80 * u_c[:, None]
+    Xc = rng_c.poisson(np.exp(np.clip(eta, -4.0, 4.0)) * 3.0).astype(np.float64)
+    assert int(Nomos(device="cpu").fit(Xc, tf_names=list(range(20)), compute_fdr=True).selected[0, 20:80].sum()) == 0
+    Xl = np.log1p(Xc / np.maximum(Xc.sum(axis=1, keepdims=True), 1.0) * 1e4)
+    assert int(Nomos(device="cpu").fit(Xl, tf_names=list(range(20)), compute_fdr=True).selected[0, 20:80].sum()) == 0
+
+    rng_t = np.random.default_rng(0)
+    X_true = rng_t.normal(size=(3000, 200)) * 0.6
+    X_true[:, 20:30] += (0.80 / 0.60) * X_true[:, [0]] * 0.75
+    r_true = Nomos(device="cpu").fit(X_true, tf_names=list(range(20)), compute_fdr=True)
+    assert int(r_true.selected[0, 20:30].sum()) == 10, f"Lost true regulon power: {int(r_true.selected[0, 20:30].sum())}"
 
 
-def test_perturbation_fusion_small_guide_no_cliff_and_null_safe():
-    """Verify perturbation_key fusion operates smoothly down to n_p=2 (no n_p<5 cliff) without small-sample null inflation."""
-    rng = np.random.default_rng(123)
-    N_ctrl, G, T = 600, 40, 6
-    genes = [f"G{i}" for i in range(G)]
-    Xc = rng.normal(size=(N_ctrl, G)).astype(np.float32)
-    r_ctrl = nomos.Nomos(device="cpu", seed=42).fit(Xc, gene_names=genes, tf_names=genes[:T], compute_fdr=False)
+def test_perturbation_key_all_containers_match_dense(tmp_path):
+    """Verify perturbation_key (with & without batch_key) works identically across dense, sparse, AnnData, and backed h5ad."""
+    import anndata as ad
+    from scipy import sparse
 
-    # Strong knockdown recovers target smoothly at n_p = 2, 3, 4 (previously dropped to 0 for n_p < 5)
-    for n_p in (2, 3, 4):
-        Xp = rng.normal(0.0, 0.3, size=(n_p, G)).astype(np.float32)
-        Xp[:, 0] -= 4.0
-        Xp[:, 15] -= 3.5
-        rp = nomos.Nomos(device="cpu", seed=42).fit(
-            np.vstack([Xc, Xp]),
-            gene_names=genes,
-            tf_names=genes[:T],
-            perturbation_key=np.array(["NT"] * N_ctrl + ["G0"] * n_p),
-            control_label="NT",
-            compute_fdr=False,
-        )
-        assert rp.weights[0, 15] > 0.35, f"Small-guide strong KD dropped at n_p={n_p}: {rp.weights[0, 15]:.4f}"
+    rng = np.random.default_rng(0)
+    X_d = rng.poisson(3.0, (240, 50)).astype(np.float64)
+    X_d[120:, 0] += rng.poisson(6.0, 120)
+    X_d[120:, 8:13] += rng.poisson(5.0, (120, 5))
+    P = np.array(["control"] * 120 + ["G0"] * 120)
+    B = np.array((["b0"] * 60 + ["b1"] * 60) * 2)
+    gnames = [f"G{i}" for i in range(50)]
+    tfs = ["G0", "G1", "G2", "G3"]
 
-    # Batch-stratified n_p = 4 (2 cells in each of 2 batches) also fuses cleanly
-    bl = np.array(["B0"] * (N_ctrl // 2) + ["B1"] * (N_ctrl // 2) + ["B0", "B0", "B1", "B1"])
-    Xp4 = rng.normal(0.0, 0.3, size=(4, G)).astype(np.float32)
-    Xp4[:, 0] -= 4.0
-    Xp4[:, 15] -= 3.5
-    rp_b = nomos.Nomos(device="cpu", seed=42).fit(
-        np.vstack([Xc, Xp4]),
-        gene_names=genes,
-        tf_names=genes[:T],
-        perturbation_key=np.array(["NT"] * N_ctrl + ["G0"] * 4),
-        control_label="NT",
-        batch_key=bl,
+    p_csr = tmp_path / "csr.h5ad"
+    p_den = tmp_path / "den.h5ad"
+    a_csr = ad.AnnData(X=sparse.csr_matrix(X_d), obs={"p": P, "b": B})
+    a_csr.var_names = gnames
+    a_csr.write_h5ad(p_csr)
+    a_den = ad.AnnData(X=X_d, obs={"p": P, "b": B})
+    a_den.var_names = gnames
+    a_den.write_h5ad(p_den)
+    a_mem = ad.AnnData(X=sparse.csr_matrix(X_d), obs={"p": P, "b": B})
+    a_mem.var_names = gnames
+
+    b_csr = ad.read_h5ad(p_csr, backed="r")
+    b_den = ad.read_h5ad(p_den, backed="r")
+    try:
+        containers = [
+            ("csr_matrix", sparse.csr_matrix(X_d)),
+            ("csc_matrix", sparse.csc_matrix(X_d)),
+            ("coo_matrix", sparse.coo_matrix(X_d)),
+            ("csr_array", sparse.csr_array(X_d)),
+            ("AnnData_csr", a_mem),
+            ("AnnData_backed_csr", b_csr),
+            ("AnnData_backed_den", b_den),
+        ]
+        for use_b in (False, True):
+            ref = Nomos(device="cpu").fit(
+                X_d, gene_names=gnames, tf_names=tfs,
+                perturbation_key=P, control_label="control",
+                batch_key=(B if use_b else None), compute_fdr=True,
+            )
+            for cname, obj in containers:
+                pk = "p" if isinstance(obj, ad.AnnData) else P
+                bk = ("b" if isinstance(obj, ad.AnnData) else B) if use_b else None
+                gn = None if isinstance(obj, ad.AnnData) else gnames
+                res = Nomos(device="cpu").fit(
+                    obj, gene_names=gn, tf_names=tfs,
+                    perturbation_key=pk, control_label="control",
+                    batch_key=bk, compute_fdr=True,
+                )
+                diff = float(np.max(np.abs(res.weights - ref.weights)))
+                assert diff < 1e-12, f"{cname} (batch={use_b}) diverged from dense: {diff}"
+                assert np.array_equal(res.selected, ref.selected), f"{cname} (batch={use_b}) calls diverged"
+    finally:
+        b_csr.file.close()
+        b_den.file.close()
+
+
+def test_small_non_tf_count_no_15_gene_cliff():
+    """Verify hidden-confounder removal stays active below 15 non-TF genes (G=25/34/35, k=5/14/15)."""
+    for G, k in ((25, 5), (34, 14), (35, 15)):
+        rng = np.random.default_rng(0)
+        n = 3000
+        X = rng.normal(size=(n, G)) * 0.6
+        u = rng.normal(size=n)
+        X[:, 0] += 0.2 * u
+        X[:, 20 : 20 + k] += 0.8 * u[:, None]
+        res = Nomos(device="auto").fit(X, tf_names=list(range(20)), compute_fdr=True)
+        fp = int(res.selected[0, 20 : 20 + k].sum())
+        assert fp == 0, f"Unexpected confounder FPs at G={G}, k={k}: {fp}"
+
+
+def test_single_factor_confounder_large_n_and_binary_states():
+    """Verify 1-factor hidden confounder at N=20,000 (loading=0.60) and binary 2-state counts produce 0 FP."""
+    rng = np.random.default_rng(1)
+    n = 20_000
+    u = rng.normal(size=n)
+    X = rng.normal(size=(n, 200)) * 0.6
+    X[:, 0] += 0.60 * u
+    X[:, 20:80] += 0.80 * u[:, None]
+    r_big = Nomos(device="auto").fit(X, tf_names=list(range(20)), compute_fdr=True)
+    assert int(r_big.selected[0, 20:80].sum()) == 0, f"Large-N confounder leak: {int(r_big.selected[0, 20:80].sum())}"
+
+    rng_b = np.random.default_rng(2)
+    nb = 3000
+    state = (rng_b.random(nb) > 0.5).astype(np.float64)
+    eta = np.zeros((nb, 300))
+    eta[:, 0] += 0.6 * state
+    eta[:, 20:100] += 0.8 * state[:, None]
+    Xb = rng_b.poisson(np.exp(eta) * 2.0).astype(np.float32)
+    r_bin = Nomos(device="auto").fit(Xb, tf_names=list(range(20)), compute_fdr=True)
+    assert int(r_bin.selected[0, 20:100].sum()) == 0, f"Binary 2-state leak: {int(r_bin.selected[0, 20:100].sum())}"
+
+
+def test_three_cell_perturbation_not_dropped():
+    """Verify perturbations with 3 cells are retained rather than dropped by a 4-cell cutoff."""
+    rng = np.random.default_rng(0)
+    C = rng.normal(size=(600, 20))
+    T = rng.normal(size=(3, 20))
+    T[:, 0] += 8.0
+    T[:, 1] += 7.2
+    m = Nomos(device="cpu")
+    m.fit(
+        np.vstack([C, T]),
+        tf_names=["G0", "G2"],
+        gene_names=[f"G{i}" for i in range(20)],
+        perturbation_key=np.array(["control"] * 600 + ["G0"] * 3),
+        control_label="control",
         compute_fdr=False,
     )
-    assert rp_b.weights[0, 15] > 0.35, f"Batch-stratified n_p=4 strong KD dropped: {rp_b.weights[0, 15]:.4f}"
-
-    # Conservative control-variance floor prevents small-sample t-inflation on noisy null guides
-    fired = 0
-    for sd in range(30):
-        rg = np.random.default_rng(900 + sd)
-        Xp_null = rg.normal(size=(2, G)).astype(np.float32)
-        rn = nomos.Nomos(device="cpu", seed=42).fit(
-            np.vstack([Xc, Xp_null]),
-            gene_names=genes,
-            tf_names=genes[:T],
-            perturbation_key=np.array(["NT"] * N_ctrl + ["G0"] * 2),
-            control_label="NT",
-            compute_fdr=False,
-        )
-        if float(np.max(np.abs(rn.weights - r_ctrl.weights))) > 1e-6:
-            fired += 1
-    assert fired <= 1, f"Small-sample null guide inflated false injections at n_p=2: {fired}/30"
+    pred = float(m.simulate_perturbation({"G0": 1.0})["G1"])
+    assert 0.60 < pred < 1.15, f"3-cell perturbation ignored or distorted (truth 0.90): {pred}"
 
 
-def test_v213_batch_key_containing_none():
-    """v2.1.3: object batch_key containing None does not raise TypeError."""
-    rng = np.random.default_rng(7)
-    X = rng.normal(size=(200, 40)).astype(np.float32)
-    b_none = np.array(["A"] * 90 + ["B"] * 90 + [None] * 20, dtype=object)
-    res = nomos.Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(8)), batch_key=b_none, compute_fdr=True)
+def test_benchmark_scaling_rank6_zero_calls():
+    """Verify the shipped rank-6 sparse scaling generator produces 0 false calls."""
+    import importlib.util
+    from pathlib import Path
+
+    p_bs = Path(__file__).resolve().parents[1] / "benchmarks" / "benchmark_scaling.py"
+    spec = importlib.util.spec_from_file_location("benchmark_scaling_mod", str(p_bs))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    X = mod.make_structured_sparse_counts(10_000, G=2000, K=6, seed=42)
+    r = Nomos(device="auto", seed=42).fit(X, tf_names=list(range(150)), compute_fdr=True)
+    assert int(r.selected.sum()) == 0, f"Rank-6 scaling null calls: {int(r.selected.sum())}"
+
+
+def test_fractional_float_continuity_and_fast_perturbation_parity():
+    """Verify ambient-subtracted fractional floats stay continuous with integer counts and fast randomized_response matches exact."""
+    from nomos._evidence import randomized_response
+
+    rng = np.random.default_rng(11)
+    n, g = 400, 80
+    Xc = rng.poisson(1.5, size=(n, g)).astype(np.float64)
+    Xc[:, 15:25] += rng.poisson(2.0, size=(n, 10)) * (Xc[:, [0]] > 1)
+    X_frac = np.maximum(Xc - rng.uniform(0.0, 0.05, size=(n, g)), 0.0)
+    r_int = Nomos(device="cpu").fit(Xc, tf_names=list(range(10)), compute_fdr=True)
+    r_flt = Nomos(device="cpu").fit(X_frac, tf_names=list(range(10)), compute_fdr=True)
+    corr = float(np.corrcoef(r_int.weights.ravel(), r_flt.weights.ravel())[0, 1])
+    assert corr > 0.99, f"Fractional-float count discontinuity: corr={corr}"
+
+    # Verify compute_fdr=False vs compute_fdr=True gives identical response & reliability in randomized_response
+    prof = Xc.copy()
+    prof[220:310, 0] += rng.poisson(5.0, 90)
+    prof[220:310, 15:20] += rng.poisson(4.0, (90, 5))
+    strata = np.array(["b0"] * 110 + ["b1"] * 110 + ["b0"] * 45 + ["b1"] * 45 + ["b0"] * 45 + ["b1"] * 45)
+    ctrl = np.array([True] * 220 + [False] * 180)
+    cond = np.array(["ctl"] * 220 + ["G0"] * 90 + ["G1"] * 90)
+    tf = np.array([0, 1, 2])
+    names = ["G0", "G1", "G2"]
+    resp_t, rel_t, _, av_t = randomized_response(prof, strata, ctrl, cond, tf, names, 0.05, compute_fdr=True)
+    resp_f, rel_f, _, av_f = randomized_response(prof, strata, ctrl, cond, tf, names, 0.05, compute_fdr=False)
+    assert np.array_equal(av_t, av_f)
+    assert float(np.max(np.abs(resp_t - resp_f))) < 1e-12
+    assert float(np.max(np.abs(rel_t - rel_f))) < 1e-12
+
+
+def test_cpu_batched_kernel_solve_contiguous():
+    """Verify CPU Intel oneMKL batched solve in _kernel_hill_epistasis_do succeeds on continuous log1p input."""
+    rng = np.random.default_rng(19)
+    X = np.log1p(rng.poisson(1.5, size=(600, 120)).astype(np.float32) * 10.0)
+    res = Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(24)), compute_fdr=False)
+    assert res.weights.shape == (24, 120)
     assert np.isfinite(res.weights).all()
+
+
+def test_perturbation_compositional_closure_invariant_bystanders():
+    """Verify perturbation FDR stays calibrated on bystanders when a perturbed TF alters a 10%-20% target module."""
+    rng = np.random.default_rng(0)
+    n, g = 300, 100
+    base = np.ones(g) * 10.0
+    base[0] = 30.0
+    tg = np.arange(10, 18)
+    base[tg] = 0.20 * base.sum() / 0.80 / len(tg)
+    L = np.exp(rng.normal(0.0, 0.25, size=2 * n))
+    mu = np.tile(base, (2 * n, 1))
+    mu[n:, 0] *= 0.25
+    mu[n:, tg] *= 2.5
+    X = rng.poisson(mu * L[:, None]).astype(np.float64)
+    lab = np.array(["ctl"] * n + ["G0"] * n)
+
+    res = Nomos(device="cpu").fit(X, tf_names=list(range(5)), perturbation_key=lab, control_label="ctl", compute_fdr=True)
+    bystanders = np.r_[5:10, 18:g]
+    assert int(res.selected[0, tg].sum()) == len(tg), f"Missed true perturbation targets: {int(res.selected[0, tg].sum())}"
+    assert int(res.selected[0, bystanders].sum()) == 0, f"Compositional closure bystander FPs: {int(res.selected[0, bystanders].sum())}"
+    assert float(res.evalues[0, bystanders].mean()) <= 1.0, f"Inflated null E-values: {float(res.evalues[0, bystanders].mean())}"
+
+
+def test_simulate_perturbation_continuous_around_d_self():
+    """Verify simulate_perturbation is smooth across dv = d_self vs d_self + 1e-3 (no exact-match jump)."""
+    rng = np.random.default_rng(101)
+    n_c, n_t, g = 200, 60, 40
+    X = rng.normal(0.0, 1.0, size=(n_c + n_t, g)).astype(np.float64)
+    # Weak self shift + noisy target shift
+    X[n_c:, 0] += 0.45
+    X[n_c:, 5] += 1.60
+    lab = np.array(["ctl"] * n_c + ["G0"] * n_t)
+    m = Nomos(device="cpu", seed=42)
+    m.fit(X, gene_names=[f"G{i}" for i in range(g)], tf_names=[f"G{i}" for i in range(6)], perturbation_key=lab, control_label="ctl", compute_fdr=False)
+    d_self = float(X[n_c:, 0].mean() - X[:n_c, 0].mean())
+    s0 = float(m.simulate_perturbation({"G0": d_self})["G5"])
+    s1 = float(m.simulate_perturbation({"G0": d_self + 1e-3})["G5"])
+    assert abs(s1 - s0) < 0.05 * max(abs(s0), 1.0), f"Discontinuous jump at d_self: {s0:.6f} -> {s1:.6f}"
+
+
+def test_simulate_perturbation_batch_stratified_no_confounder_leak():
+    """Verify batch_key prevents pure batch-shift confounding from leaking into simulate_perturbation."""
+    rng = np.random.default_rng(102)
+    n_c, n_t, g = 200, 100, 30
+    # Controls 90% B0, perturbed G0 90% B1; true causal effect G0->G5 is 0.0, pure batch B1 shift is +10.0 on G5!
+    b_c = np.array(["B0"] * 180 + ["B1"] * 20)
+    b_t = np.array(["B0"] * 10 + ["B1"] * 90)
+    batches = np.concatenate([b_c, b_t])
+    X = rng.normal(0.0, 0.5, size=(n_c + n_t, g)).astype(np.float64)
+    X[batches == "B1", 5] += 10.0
+    X[n_c:, 0] += 3.0  # strong G0 delivery, zero causal effect on G5
+    lab = np.array(["ctl"] * n_c + ["G0"] * n_t)
+    m = Nomos(device="cpu", seed=42)
+    m.fit(X, gene_names=[f"G{i}" for i in range(g)], tf_names=[f"G{i}" for i in range(5)], batch_key=batches, perturbation_key=lab, control_label="ctl", compute_fdr=False)
+    pred_g5 = float(m.simulate_perturbation({"G0": 3.0})["G5"])
+    assert abs(pred_g5) < 0.75, f"Unstratified batch effect leaked into simulate_perturbation: pred_g5={pred_g5:.4f}"
+
+
+def test_simulate_perturbation_respects_prior_mask():
+    """Verify prior_mask[0, 5] == False strictly zeros predicted shift on forbidden edge G0 -> G5."""
+    rng = np.random.default_rng(103)
+    n_c, n_t, g = 200, 80, 30
+    X = rng.normal(0.0, 0.5, size=(n_c + n_t, g)).astype(np.float64)
+    X[n_c:, 0] += 3.0
+    X[n_c:, 5] += 5.0
+    X[n_c:, 6] += 4.0
+    lab = np.array(["ctl"] * n_c + ["G0"] * n_t)
+    pm = np.ones((5, g), dtype=bool)
+    pm[0, 5] = False  # forbid G0 -> G5
+    m = Nomos(device="cpu", seed=42)
+    m.fit(X, gene_names=[f"G{i}" for i in range(g)], tf_names=[f"G{i}" for i in range(5)], perturbation_key=lab, control_label="ctl", prior_mask=pm, compute_fdr=False)
+    sim1 = m.simulate_perturbation({"G0": 3.0}, n_steps=1)
+    assert abs(float(sim1["G5"])) < 1e-12, f"Direct forbidden edge G0->G5 leaked in 1-step propagation: {float(sim1['G5']):.4f}"
+    sim = m.simulate_perturbation({"G0": 3.0})
+    assert abs(float(sim["G5"])) < 0.05, f"Forbidden prior_mask edge G0->G5 leaked into steady-state simulate_perturbation: {float(sim['G5']):.4f}"
+    assert float(sim["G6"]) > 2.0, f"Allowed edge G0->G6 lost signal: {float(sim['G6']):.4f}"
+    pm_col = np.ones((5, g), dtype=bool)
+    pm_col[:, 5] = False
+    m2 = Nomos(device="cpu", seed=42)
+    m2.fit(X, gene_names=[f"G{i}" for i in range(g)], tf_names=[f"G{i}" for i in range(5)], perturbation_key=lab, control_label="ctl", prior_mask=pm_col, compute_fdr=False)
+    assert abs(float(m2.simulate_perturbation({"G0": 3.0})["G5"])) < 1e-12
+
+
+def test_simulate_perturbation_sham_no_unshrunk_bypass():
+    """Verify a pure sham perturbation (rel_pert == 0) does not inject unshrunk noise into simulate_perturbation."""
+    rng = np.random.default_rng(104)
+    n_c, n_t, g = 300, 40, 30
+    X = rng.normal(0.0, 1.0, size=(n_c + n_t, g)).astype(np.float64)
+    lab = np.array(["ctl"] * n_c + ["G0"] * n_t)
+    m = Nomos(device="cpu", seed=42)
+    m.fit(X, gene_names=[f"G{i}" for i in range(g)], tf_names=[f"G{i}" for i in range(5)], perturbation_key=lab, control_label="ctl", compute_fdr=False)
+    d_sh = float(X[n_c:, 0].mean() - X[:n_c, 0].mean())
+    sim = m.simulate_perturbation({"G0": d_sh}).to_numpy()
+    non_self_max = float(np.max(np.abs(sim[1:])))
+    assert non_self_max < 0.08, f"Sham perturbation injected unshrunk noise into simulate_perturbation: max={non_self_max:.4f}"
+
+
+def test_simulate_perturbation_3cell_arm_and_unexpressed_crispra_tf():
+    """Verify 3-cell perturbation arms and CRISPRa TFs with zero baseline expression in controls propagate accurately."""
+    rng = np.random.default_rng(105)
+    n_c, n_t, g = 200, 3, 25
+    X = rng.normal(0.0, 0.2, size=(n_c + n_t, g)).astype(np.float64)
+    X[:n_c, 0] = 0.0  # completely unexpressed in control cells (CRISPRa activation)
+    X[n_c:, 0] = 2.0
+    X[n_c:, 5] += 1.8  # true slope 0.90
+    lab = np.array(["ctl"] * n_c + ["G0"] * n_t)
+    m = Nomos(device="cpu", seed=42)
+    m.fit(X, gene_names=[f"G{i}" for i in range(g)], tf_names=[f"G{i}" for i in range(4)], perturbation_key=lab, control_label="ctl", compute_fdr=False)
+    pred = float(m.simulate_perturbation({"G0": 1.0})["G5"])
+    assert 0.65 <= pred <= 1.15, f"3-cell unexpressed CRISPRa arm failed to propagate: pred={pred:.4f}"
+
+
+def test_big_tg_rcw_hub_parity_8m_boundary():
+    """Verify _norm_rcw_inplace_f32(pure_mult=False) matches _rcw_hub_abs_valid + _rms_norm_valid."""
+    import torch
+    from nomos._response import _rcw_hub_abs_valid, _rms_norm_valid, _norm_rcw_inplace_f32
+    rng = np.random.default_rng(106)
+    M = torch.as_tensor(rng.normal(0.0, 1.0, size=(64, 128)), dtype=torch.float64)
+    M[0, :] *= 10.0  # strong row hub to expose (rm + cm) vs RMS(rm, cm) divergence!
+    valid = torch.ones_like(M, dtype=torch.bool)
+    valid[:, 0] = False
+    ref = _rms_norm_valid(_rcw_hub_abs_valid(M, valid), valid).float()
+    big = _norm_rcw_inplace_f32(M.clone(), valid, pure_mult=False)
+    max_diff = float((ref - big).abs().max().item())
+    assert max_diff < 1e-5, f"_norm_rcw_inplace_f32 diverges from _rcw_hub_abs_valid: max_diff={max_diff:.6f}"
+
+
+def test_ill_conditioned_gram_and_nonneg_loo_gcv():
+    import torch
+    from nomos._response import _loo_gcv_lava_gram, _tf_subspace_partial
+
+    rng = np.random.default_rng(707)
+    n_ic, g_ic = 120, 18
+    base_col = rng.normal(size=(n_ic, 1))
+    X_ic = np.hstack([base_col + (10.0 ** (-k)) * rng.normal(size=(n_ic, 1)) for k in range(1, 7)] + [rng.normal(size=(n_ic, g_ic - 6))])
+    r_ic = Nomos("cpu").fit(X_ic, tf_names=list(range(6)), compute_fdr=True)
+    assert np.isfinite(r_ic.weights).all()
+    assert np.isfinite(r_ic.evalues).all()
+    assert np.isfinite(r_ic.qvalues).all()
+
+    zc = X_ic - X_ic.mean(axis=0, keepdims=True)
+    zc /= np.maximum(np.linalg.norm(zc, axis=0, keepdims=True), 1e-12)
+    gram_ic = torch.as_tensor(0.5 * (zc.T @ zc + (zc.T @ zc).T), dtype=torch.float64)
+    act_t = torch.ones(g_ic, dtype=torch.bool)
+    tf_t = torch.arange(6, dtype=torch.long)
+    w_lv, w_cr = _loo_gcv_lava_gram(("primal_gram", gram_ic), act_t, tf_t, n_ic, torch.device("cpu"))
+    assert torch.isfinite(w_lv).all() and torch.isfinite(w_cr).all()
+    car_ic, b_ic = _tf_subspace_partial(("primal_gram", gram_ic), act_t, tf_t, lam=0.0, device=torch.device("cpu"))
+    assert torch.isfinite(car_ic).all() and torch.isfinite(b_ic).all()
+
+
+def test_sparse_zero_median_randomized_response_exact_parity():
+    import scipy.sparse as sp
+    from nomos._evidence import randomized_response
+
+    rng = np.random.default_rng(808)
+    n_c, n_t, g = 2400, 120, 60
+    # Mix 45 sparse (<50% nonzero -> zero median) and 15 housekeeping (>70% nonzero -> positive median) columns
+    lam = np.array([0.25] * 45 + [3.5] * 15)[None, :]
+    X = rng.poisson(lam, size=(n_c + 2 * n_t, g)).astype(np.float64)
+    X[n_c : n_c + n_t, 0] += rng.poisson(6.0, size=n_t)
+    X[n_c : n_c + n_t, 5:10] += rng.poisson(4.0, size=(n_t, 5))
+    X[n_c : n_c + n_t, 50:53] += rng.poisson(5.0, size=(n_t, 3))
+    strata = np.zeros(X.shape[0], dtype=int)
+    ctrl = np.array([True] * n_c + [False] * (2 * n_t))
+    cond = np.array(["ctl"] * n_c + ["G0"] * n_t + ["G1"] * n_t)
+    tf = np.array([0, 1, 2])
+    names = ["G0", "G1", "G2"]
+
+    r_den, rl_den, ev_den, av_den = randomized_response(X, strata, ctrl, cond, tf, names, 0.05, compute_fdr=True)
+    r_csr, rl_csr, ev_csr, av_csr = randomized_response(sp.csr_matrix(X), strata, ctrl, cond, tf, names, 0.05, compute_fdr=True)
+    assert np.array_equal(av_den, av_csr)
+    assert float(np.max(np.abs(r_den - r_csr))) < 1e-12
+    assert float(np.max(np.abs(rl_den - rl_csr))) < 1e-12
+    assert float(np.max(np.abs(np.log1p(ev_den) - np.log1p(ev_csr)))) < 1e-12
+
+
+def test_overdispersed_nb_high_share_depth_null_zero_fp():
+    """Overdispersed NB counts with high-share regulators and no links must produce 0 FDR calls."""
+    rng = np.random.default_rng(9000)
+    n, g, t = 4000, 200, 20
+    base = rng.lognormal(0.0, 1.0, size=g)
+    base[:t] *= 6.0
+    share = base / base.sum()
+    for size, depth_sd in [(2.0, 0.0), (0.5, 0.5)]:
+        lib = (
+            4000.0 * np.exp(rng.normal(0.0, depth_sd, size=(n, 1)))
+            if depth_sd > 0
+            else np.full((n, 1), 4000.0)
+        )
+        mu = lib * share[None, :]
+        X = rng.poisson(rng.gamma(size, mu / size)).astype(np.float32)
+        res = Nomos(device="cpu", seed=42).fit(
+            X,
+            tf_names=[f"G{i}" for i in range(t)],
+            gene_names=[f"G{i}" for i in range(g)],
+            compute_fdr=True,
+        )
+        assert int(res.significant.sum()) == 0, f"Unexpected FP on NB(size={size}, dsd={depth_sd})"
+
+    # Single bursty dominant gene (15% share, size=0.3) inside depth-varying NB counts
+    rng2 = np.random.default_rng(9100)
+    b2 = rng2.lognormal(0.0, 0.7, size=150)
+    b2[0] = 0.15 * b2[1:].sum() / 0.85
+    sh2 = b2 / b2.sum()
+    lib2 = 4000.0 * np.exp(rng2.normal(0.0, 0.5, size=(4000, 1)))
+    mu2 = lib2 * sh2[None, :]
+    sz2 = np.full(150, 2.0)
+    sz2[0] = 0.3
+    X2 = rng2.poisson(rng2.gamma(sz2[None, :], mu2 / sz2[None, :])).astype(np.float32)
+    res2 = Nomos(device="cpu", seed=42).fit(
+        X2,
+        tf_names=[f"G{i}" for i in range(15)],
+        gene_names=[f"G{i}" for i in range(150)],
+        compute_fdr=True,
+    )
+    assert int(res2.significant.sum()) == 0
+
+
+def test_simulate_perturbation_row_order_invariant_above_4096():
+    """simulate_perturbation must be invariant to row ordering even when N > 4,096."""
+    rng = np.random.default_rng(77)
+    n, g = 5000, 40
+    z = rng.normal(size=(n, 3))
+    sc = np.linspace(0.5, 3.0, n)[:, None]
+    X = (sc * (rng.normal(scale=0.5, size=(n, g)) + z @ rng.normal(scale=0.4, size=(3, g)))).astype(np.float64)
+    perm = rng.permutation(n)
+    gnames = [f"G{i}" for i in range(g)]
+    r_a = Nomos(device="cpu", seed=42).fit(X, tf_names=gnames[:3], gene_names=gnames, compute_fdr=False)
+    r_b = Nomos(device="cpu", seed=42).fit(X[perm], tf_names=gnames[:3], gene_names=gnames, compute_fdr=False)
+    pa = r_a.simulate_perturbation({"G0": 1.0})
+    pb = r_b.simulate_perturbation({"G0": 1.0})
+    rel_diff = float(np.linalg.norm(pa - pb) / max(np.linalg.norm(pa), 1e-12))
+    assert rel_diff < 1e-10, f"Row-order drift above 4096 cells: {rel_diff}"
+
+
+def test_exact_ebh_qvalues_pos_reduction_parity():
+    """Verify O(|E > 1|) e-BH qvalues() matches full-matrix argsort bit-for-bit (0.0 diff)."""
+    from nomos._evidence import qvalues
+
+    def _ref_qvalues(evalues: np.ndarray, included: np.ndarray) -> np.ndarray:
+        out = np.ones_like(evalues, dtype=np.float64)
+        if not np.any(included):
+            return out
+        e = np.asarray(evalues[included], dtype=np.float64)
+        order = np.argsort(-e, kind="mergesort")
+        k = np.arange(1, len(order) + 1, dtype=np.float64)
+        with np.errstate(divide="ignore", over="ignore"):
+            cutoff = len(e) / e[order] / k
+        q = np.minimum.accumulate(np.minimum(cutoff, 1.0)[::-1])[::-1]
+        flat = np.empty_like(e)
+        flat[order] = q
+        out[included] = flat
+        return out
+
+    rng = np.random.default_rng(77)
+    for e_mat in [
+        np.zeros((10, 50)),
+        rng.uniform(0.0, 1.0, size=(20, 100)),
+        np.exp(rng.normal(-2.0, 4.0, size=(30, 200))),
+        np.array([[0.5, 1.0, 1.0001, 20.0, 500.0], [0.0, 0.99, 1.0, 20.0, 1e9]]),
+    ]:
+        inc = np.ones(e_mat.shape, dtype=bool)
+        inc[:, 0] = False
+        assert np.max(np.abs(qvalues(e_mat, inc) - _ref_qvalues(e_mat, inc))) == 0.0
+
+
+def test_monotone_depth_recall_5000_umi():
+    """Ensure 5%-share 8-target multinomial UMI program has monotone 8/8 recall across 4000, 5000, 7000 UMI."""
+    for umi in (4000, 5000, 7000):
+        rng = np.random.default_rng(2100)
+        n, g, k, share = 3000, 70, 8, 0.05
+        z = rng.normal(size=n)
+        base = np.ones(g); base[0] = 3.0; tg = np.arange(2, 2 + k)
+        base[tg] = share * base.sum() / (1.0 - share) / k
+        eta = np.zeros((n, g)); eta[:, 0] = 0.6 * z; eta[:, tg] = 0.5 * z[:, None]
+        p = base[None, :] * np.exp(eta); p /= p.sum(1, keepdims=True)
+        X = np.vstack([rng.multinomial(umi, p[i]) for i in range(n)]).astype(np.float32)
+        res = Nomos("cpu").fit(X, tf_names=[0, 1], compute_fdr=True)
+        assert int(res.selected[0, tg].sum()) == 8
+        assert int(res.selected.sum()) == 8
+
+
+def test_high_rank_k12_k24_latent_program_null():
+    """Ensure shared latent-program count nulls at rank K=12 and K=24 produce 0 false calls."""
+    import scipy.sparse as sp
+    import torch
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    for k_lat, sd in ((12, 1), (24, 0)):
+        rng = np.random.default_rng(sd)
+        n, g = 4000, 600
+        h = rng.normal(size=(n, k_lat))
+        load = rng.normal(0.0, 0.5, size=(k_lat, g))
+        depth = np.exp(rng.normal(0.0, 0.6, size=(n, 1)))
+        lam = np.clip(depth * np.exp(h @ load - 2.2), 1e-4, 50.0)
+        X = sp.csr_matrix(rng.poisson(lam).astype(np.float32))
+        res = Nomos(dev).fit(X, tf_names=list(range(45)), compute_fdr=True)
+        assert int(res.selected.sum()) == 0
+
+
+def test_zero_6000_gene_estimator_step():
+    """Verify no hard 6,000-gene estimator cutoff exists across primal gene panels."""
+    import inspect
+    import nomos._response as _rp
+    assert "6000" not in inspect.getsource(_rp)
+
+
+def test_adversarial_tf_and_gene_permutation_invariance_above_6000():
+    """Verify primal G > 6,000 + T = 150 is invariant to adversarial regulator reversal and gene permutation."""
+    import torch
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    rng = np.random.default_rng(6100)
+    # Test primal (n >= g) above 6,000 genes on CUDA, or compact primal size on CPU.
+    if dev == "cuda":
+        n_p, g_p, t_p = 6200, 6100, 150
+    else:
+        n_p, g_p, t_p = 320, 260, 140
+    X = rng.poisson(1.5, size=(n_p, g_p)).astype(np.float32)
+    X[:, t_p : t_p + 6] += rng.poisson(1.5 * (X[:, [0]] > 1), size=(n_p, 6)).astype(np.float32)
+    gnames = [f"G{i}" for i in range(g_p)]
+    tnames = gnames[:t_p]
+    r0 = Nomos(dev).fit(X, tf_names=tnames, gene_names=gnames, compute_fdr=True)
+
+    perm_g = rng.permutation(g_p)
+    tnames_rev = list(reversed(tnames))
+    gnames_p = [gnames[i] for i in perm_g]
+    r1 = Nomos(dev).fit(X[:, perm_g], tf_names=tnames_rev, gene_names=gnames_p, compute_fdr=True)
+
+    inv_g = np.argsort(perm_g)
+    w1_aligned = r1.weights[::-1, :][:, inv_g]
+    s1_aligned = r1.selected[::-1, :][:, inv_g]
+    assert float(np.max(np.abs(r0.weights - w1_aligned))) < 5e-4
+    assert int(np.sum(r0.selected != s1_aligned)) == 0
+
+
+def test_dual_vs_primal_exact_parity_across_n_eq_g():
+    """Verify Dual (N < G) and Primal (N >= G) evaluate identical nu_g_eiv and spectral operators (<= 1e-5 rel L2, 0 flips)."""
+    import torch
+    from nomos._measurement import _ActiveColumnView
+    from nomos._response import infer_unified_grn
+    from nomos._evidence import conditional_ranks, qvalues
+
+    rng = np.random.default_rng(101)
+    n, g, t = 239, 240, 16
+    u = rng.normal(size=(n, 1))
+    ld = np.where(rng.random(g) < 0.4, 0.5, 0.0)
+    z = rng.normal(size=(n, 4))
+    eta = u * ld[None, :]
+    for k in range(4):
+        eta[:, k] += 0.6 * z[:, k]
+        eta[:, t + 6 * k : t + 6 * (k + 1)] += 0.6 * z[:, [k]]
+    base = rng.lognormal(0.0, 0.8, size=g)
+    base /= base.sum()
+    lib = 3000.0 * np.exp(rng.normal(0.0, 0.3, size=(n, 1)))
+    X = rng.poisson(lib * base[None, :] * np.exp(eta)).astype(np.float32)
+
+    dev_str = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = torch.device(dev_str)
+    r_dual = Nomos(dev_str).fit(X, tf_names=list(range(t)), compute_fdr=True)
+
+    # Force Primal branch on the identical N=239 < G=240 data by passing through measure_expression internals with primal forced:
+    xv = _ActiveColumnView(X, np.arange(g, dtype=np.int64))
+    # Pad 2 zero-weight dummy cells? No: compare against monkeypatched primal branch via temporary wrapper!
+    import nomos._measurement as _mm
+    orig_dual = _mm._dual_exact_factors_and_fdr
+    try:
+        # Force measure_expression to execute the primal streaming Gram path by temporarily raising n >= g check via wrapper:
+        src_m = open(_mm.__file__).read()
+        assert "    if n < g:" in src_m
+        ns_p = {}
+        exec(compile(src_m.replace("    if n < g:", "    if False:"), _mm.__file__, "exec"), ns_p)
+        z_sq_p, z_lg_p, psub_p, e_p, sc_p, dim_p, _, _, fb_p = ns_p["measure_expression"](
+            xv, np.zeros(n, dtype=np.int64), dev, chunk_size=8192, compute_fdr=True, tf_idx=np.arange(t, dtype=np.int64)
+        )
+    finally:
+        _mm._dual_exact_factors_and_fdr = orig_dual
+    tf_t = torch.arange(t, dtype=torch.long, device=dev)
+    w_p, _, diag_p = infer_unified_grn(z_sq_p, z_lg_p, psub_p, e_p, sc_p, dim_p, n, tf_t)
+    inc = np.ones((t, g), dtype=bool)
+    inc[np.arange(t), np.arange(t)] = False
+    ev_p = conditional_ranks(fb_p, n, np.arange(t, dtype=np.int64), inc, dev, weights_ref=w_p, e_tf_bar=float(e_p[tf_t].mean().item()), e_rel=e_p)
+    sel_p = qvalues(ev_p, inc) <= 0.05
+
+    rel_l2 = float(np.linalg.norm(r_dual.weights - w_p) / max(np.linalg.norm(r_dual.weights), 1e-12))
+    flips = int((r_dual.selected ^ sel_p).sum())
+    assert abs(float(r_dual.diagnostics["f_eff"]) - float(diag_p["f_eff"])) < 1e-5
+    assert rel_l2 <= 1e-5, f"Dual vs Forced Primal rel_L2={rel_l2}"
+    assert flips == 0, f"Dual vs Forced Primal call flips={flips}"
+
+
+def test_cp10k_and_log1p_cp10k_broad_confounder_zero_fp():
+    """Ensure broad single-factor confounders produce 0 false calls on raw counts, CP10k, and log1p(CP10k)."""
+    import torch
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    rng = np.random.default_rng(705)
+    n, g, k = 3000, 200, 60
+    u = rng.normal(size=n)
+    eta = np.zeros((n, g))
+    eta[:, 0] += 0.55 * u
+    eta[:, 20 : 20 + k] += 0.80 * u[:, None]
+    X_raw = rng.poisson(np.exp(np.clip(eta, -4.0, 4.0)) * 3.0).astype(np.float64)
+    X_cp10k = 1e4 * X_raw / np.maximum(X_raw.sum(axis=1, keepdims=True), 1.0)
+    X_log1p = np.log1p(X_cp10k)
+
+    for Xi in (X_raw, X_cp10k, X_log1p):
+        res = Nomos(dev).fit(Xi.astype(np.float32), tf_names=list(range(20)), compute_fdr=True)
+        assert int(res.selected.sum()) == 0
+
+
+def test_lognormal_heteroskedastic_clipped_k6_program_zero_fp():
+    """Ensure log-normal baseline heteroskedastic clipped K=6 Poisson programs produce 0 false calls."""
+    import scipy.sparse as sp
+    import torch
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    rng = np.random.default_rng(0)
+    n, g, t, k_lat = 4000, 1200, 90, 6
+    Lm = rng.normal(0.0, 0.5, size=(g, k_lat)).astype(np.float32)
+    gm = rng.normal(0.0, 1.0, size=g).astype(np.float32)
+    H = rng.normal(0.0, 1.0, size=(n, k_lat)).astype(np.float32)
+    X = sp.csr_matrix(rng.poisson(np.exp(np.clip(H @ Lm.T + gm[None, :] - 2.6, -12.0, 3.0))).astype(np.float32))
+    tfs = np.sort(np.random.default_rng(1).choice(g, size=t, replace=False)).tolist()
+    res = Nomos(dev).fit(X, tf_names=tfs, compute_fdr=True)
     assert int(res.selected.sum()) == 0
 
 
-def test_v213_tiny_control_batch_no_false_fusion():
-    """v2.1.3: tiny 3-cell control batch gives 0/20 false fusions on Gaussian & Poisson while preserving unequal-variance batch power."""
-    for dist in ("gauss", "poisson"):
-        fused = 0
-        for g_sd in range(20):
-            rng = np.random.default_rng(700 + g_sd + (1000 if dist == "poisson" else 0))
-            N_c, N_p, G = 403, 2, 30
-            X = rng.normal(0.0, 1.0, size=(N_c + N_p, G)).astype(np.float32) if dist == "gauss" else rng.poisson(2.0, size=(N_c + N_p, G)).astype(np.float32)
-            b_lbl = np.array(["b0"] * 200 + ["b1"] * 200 + ["b_tiny"] * 3 + ["b_tiny"] * N_p)
-            p_lbl = np.array(["ctrl"] * N_c + ["G0"] * N_p)
-            gnames = [f"G{i}" for i in range(G)]
-            r0 = nomos.Nomos(device="cpu", seed=42).fit(
-                X[:N_c], gene_names=gnames, tf_names=gnames[:5], batch_key=b_lbl[:N_c], compute_fdr=False
-            )
-            r1 = nomos.Nomos(device="cpu", seed=42).fit(
-                X, gene_names=gnames, tf_names=gnames[:5], batch_key=b_lbl,
-                perturbation_key=p_lbl, control_label="ctrl", compute_fdr=False,
-            )
-            if float(np.max(np.abs(r1.weights[0] - r0.weights[0]))) > 1e-3:
-                fused += 1
-        max_ok = 0 if dist == "gauss" else 1
-        assert fused <= max_ok, f"Expected <= {max_ok} false fusions on tiny 3-cell batch ({dist}), got {fused}/20"
+def test_perturbation_fdr_exact_hypergeom_above_2000_controls():
+    """Exact stratified Hoeffding-MGF perturbation e-values stay calibrated above 2,000 controls with zero rare-gene explosion."""
+    from nomos._evidence import _HoeffdingMGFState
 
-    # Unequal-variance large batches (sd=1 vs sd=3): conjugate EB + Welch-t preserves true-effect fusion power!
-    rng_u = np.random.default_rng(123)
-    Xu = np.vstack([rng_u.normal(0.0, 1.0, size=(200, 30)), rng_u.normal(0.0, 3.0, size=(200, 30)), rng_u.normal(0.0, 1.0, size=(20, 30))]).astype(np.float32)
-    Xu[400:, 0] += 1.5; Xu[400:, 5:9] += 1.2
-    bu = np.array(["b_lo"] * 200 + ["b_hi"] * 200 + ["b_lo"] * 20)
-    pu = np.array(["ctrl"] * 400 + ["G0"] * 20)
-    gn = [f"G{i}" for i in range(30)]
-    ru = nomos.Nomos(device="cpu", seed=42).fit(Xu, gene_names=gn, tf_names=gn[:5], batch_key=bu, perturbation_key=pu, control_label="ctrl", compute_fdr=False)
-    assert float(np.min(ru.weights[0, 5:9])) > 0.40
+    # Direct exact Hoeffding-MGF null check at Norman scale (na=11,855, nz=50, rare x_ctrl=0, y_trt=1)
+    st = _HoeffdingMGFState(1)
+    st.add_counts(11905, 50, np.array([1]), np.array([1]), np.array([0]), np.array([0]))
+    e_rare = float(np.exp(st.finalize_log_e(500.0)[0]))
+    assert e_rare < 10.0, f"Rare-gene e-value exploded: {e_rare}"
+
+    rng = np.random.default_rng(771)
+    na, nz, g = 2500, 40, 200
+    X = rng.poisson(0.05, size=(na + nz, g)).astype(np.float32)
+    X[:, :20] = rng.poisson(3.0, size=(na + nz, 20)).astype(np.float32)
+    pert = np.array(["ctrl"] * na + ["G0"] * nz)
+    X[na:, 0] += 8.0
+    gnames = [f"G{i}" for i in range(g)]
+    res = Nomos(device="cpu", seed=42).fit(
+        X,
+        tf_names=["G0", "G1", "G2"],
+        gene_names=gnames,
+        perturbation_key=pert,
+        control_label="ctrl",
+        compute_fdr=True,
+    )
+    sel_non_self = int(res.selected[0, 1:].sum())
+    assert sel_non_self == 0, f"Expected 0 null perturbation calls above 2,000 controls, got {sel_non_self}"
 
 
-def test_v213_tiny_dof_strata_weights_bounded():
-    """v2.1.3: batch strata with N - D <= 2 stay bounded across 10 seeds both unmasked and with prior_mask."""
-    from nomos._solver import fit_nomos_core
-
-    pm = np.ones((5, 30), dtype=bool)
-    pm[4, 5:] = False
-    for sd in range(10):
-        rng = np.random.default_rng(sd)
-        for n_extra in (1, 2):
-            X = rng.normal(size=(40, 30)).astype(np.float32)
-            D = 40 - n_extra
-            b = np.array([f"b{i}" for i in range(D)] + ["b0"] * n_extra)
-            for use_pm in (None, pm):
-                out = fit_nomos_core(X, np.arange(5), batch_labels=b, prior_mask=use_pm, compute_fdr=False, device="cpu", seed=42)
-                assert np.isfinite(out["W"]).all() and float(np.max(np.abs(out["W"]))) < 1.0
-                assert np.isfinite(out["W_pert"]).all() and float(np.max(np.abs(out["W_pert"]))) < 3.0
+def test_continuous_all_nonzero_n_lt_g_v_occ_no_corruption():
+    """All-nonzero continuous matrices at N < G must give w_det == 0 and no Gram corruption."""
+    rng = np.random.default_rng(4201)
+    n, g, t = 299, 300, 15
+    Z = rng.normal(size=(n + 1, 4))
+    L = rng.normal(size=(g, 4)) * 0.4
+    X_full = np.exp(0.25 * (Z @ L.T + rng.normal(scale=0.5, size=(n + 1, g)))).astype(np.float64)
+    assert float(X_full.min()) > 0.0
+    tfs = [f"G{i}" for i in range(t)]
+    gnames = [f"G{i}" for i in range(g)]
+    r_primal = Nomos(device="cpu", seed=42).fit(X_full, tf_names=tfs, gene_names=gnames, compute_fdr=False)
+    r_dual = Nomos(device="cpu", seed=42).fit(X_full[:n], tf_names=tfs, gene_names=gnames, compute_fdr=False)
+    corr = float(np.corrcoef(r_primal.weights.ravel(), r_dual.weights.ravel())[0, 1])
+    assert corr > 0.97, f"All-nonzero N<G vs N=G weight corr collapsed to {corr:.4f}"
 
 
-def test_v213_empty_zero_column_input_and_meniscus_empty_latent():
-    """v2.1.3: (N, 0) input matrix returns empty zero-edge GRNResult with UserWarning; obsm['X_meniscus']=(N,0) passes cleanly."""
+def test_dual_float64_cp10k_sparse_subset_no_crash():
+    """Float64 normalized CP10k/CPM with N < G and 6-10 sparse genes must not crash Dual allocation."""
+    rng = np.random.default_rng(509)
+    for n, g, n_sparse in [(50, 200, 6), (120, 150, 10)]:
+        X = rng.lognormal(0.0, 0.5, size=(n, g)).astype(np.float64)
+        for j in range(n_sparse):
+            X[rng.random(n) < 0.4, j] = 0.0
+        X_cp10k = 1e4 * X / X.sum(axis=1, keepdims=True)
+        X_log = np.log1p(X_cp10k)
+        tfs = [f"G{i}" for i in range(10)]
+        gnames = [f"G{i}" for i in range(g)]
+        for X_in in (X_cp10k, X_log):
+            r = Nomos(device="cpu", seed=42).fit(X_in, tf_names=tfs, gene_names=gnames, compute_fdr=True)
+            assert r.weights.shape == (10, g)
+            assert np.all(np.isfinite(r.weights))
+
+
+def test_result_cell_activity_api_and_as_dataframe():
+    """Both GRNResult.cell_activity and Nomos.cell_activity support as_dataframe=True/False."""
+    rng = np.random.default_rng(818)
+    X = rng.poisson(2.0, size=(80, 40)).astype(np.float32)
+    tfs = [f"G{i}" for i in range(5)]
+    gnames = [f"G{i}" for i in range(40)]
+    m = Nomos(device="cpu", seed=42)
+    res = m.fit(X, tf_names=tfs, gene_names=gnames, compute_fdr=False)
+    df = res.cell_activity(X)
+    arr = res.cell_activity(X, as_dataframe=False)
+    df2 = m.cell_activity(X, as_dataframe=True)
+    arr2 = m.cell_activity(X, as_dataframe=False)
+    assert df.shape == (80, 5) and arr.shape == (80, 5)
+    assert np.allclose(df.to_numpy(), arr)
+    assert np.allclose(df.to_numpy(), df2.to_numpy())
+    assert np.allclose(arr, arr2)
+
+
+def test_response_smooth_across_w_cont_and_n_eq_g():
+    """No step discontinuity in weights across e_tf_bar=0.50 (w_cont=0.25) or N == G."""
+    rng = np.random.default_rng(612)
+    n, g, t = 120, 120, 10
+    X = rng.normal(loc=5.0, scale=1.0, size=(n + 2, g)).astype(np.float64)
+    tfs = [f"G{i}" for i in range(t)]
+    gnames = [f"G{i}" for i in range(g)]
+    r_hi = Nomos(device="cpu", seed=42).fit(X[: n + 1], tf_names=tfs, gene_names=gnames, compute_fdr=False)
+    r_eq = Nomos(device="cpu", seed=42).fit(X[:n], tf_names=tfs, gene_names=gnames, compute_fdr=False)
+    r_lo = Nomos(device="cpu", seed=42).fit(X[: n - 1], tf_names=tfs, gene_names=gnames, compute_fdr=False)
+    d_above = float(np.linalg.norm(r_hi.weights - r_eq.weights) / max(np.linalg.norm(r_eq.weights), 1e-12))
+    d_across = float(np.linalg.norm(r_eq.weights - r_lo.weights) / max(np.linalg.norm(r_eq.weights), 1e-12))
+    # Crossing N == G should not exhibit a step jump far above adding/removing one sample above N == G
+    assert d_across < 1.5 * max(d_above, 0.05), f"Step jump at N==G: d_above={d_above:.4f}, d_across={d_across:.4f}"
+def test_big_tg_8m_refinement_and_w_cont_smooth():
+    """Continuous refinement runs smoothly across e_tf_bar=0.50 with zero step jump."""
+    import torch
+    from nomos._response import infer_unified_grn
+
+    rng = np.random.default_rng(707)
+    n, g, t = 140, 80, 12
+    X = rng.normal(loc=4.0, scale=1.0, size=(n, g)).astype(np.float64)
+    for k in range(4):
+        X[:, 20 + k] = 0.7 * X[:, k] + 0.5 * rng.normal(size=n)
+    Z = (X - X.mean(axis=0)) / np.maximum(X.std(axis=0), 1e-8) / np.sqrt(n)
+    Zt = torch.as_tensor(Z, dtype=torch.float64)
+    Xt = torch.as_tensor(X, dtype=torch.float64)
+    tf = torch.arange(t, dtype=torch.long)
+    scale = torch.ones(g, dtype=torch.float64)
+    w_lo, _, _ = infer_unified_grn(Zt, Zt, Xt, torch.full((g,), 0.499, dtype=torch.float64), scale, n - 2, n, tf)
+    w_hi, _, _ = infer_unified_grn(Zt, Zt, Xt, torch.full((g,), 0.501, dtype=torch.float64), scale, n - 2, n, tf)
+    rel_step = float(np.linalg.norm(w_hi - w_lo) / max(np.linalg.norm(w_lo), 1e-12))
+    assert rel_step < 0.02, f"Hard step across e_tf_bar=0.50 (w_cont=0.25): rel_L2={rel_step:.4f}"
+
+
+def test_sparse_perturbation_all_zero_row_above_2000_controls():
+    """Sparse CSR perturbation matrix with na > 2,000 and an all-zero perturbed cell must not crash."""
+    from scipy import sparse
+
+    rng = np.random.default_rng(9102)
+    na, nz, g = 2050, 30, 120
+    X = rng.poisson(0.25, size=(na + nz, g)).astype(np.float32)
+    X[na:, 0] += 8.0
+    X[na, :] = 0.0  # all-zero perturbed cell
+    pert = np.array(["ctrl"] * na + ["G0"] * nz)
+    gnames = [f"G{i}" for i in range(g)]
+    r = Nomos(device="cpu", seed=42).fit(
+        sparse.csr_matrix(X),
+        tf_names=["G0", "G1", "G2"],
+        gene_names=gnames,
+        perturbation_key=pert,
+        control_label="ctrl",
+        compute_fdr=True,
+    )
+    assert np.all(np.isfinite(r.weights))
+    assert int(r.selected[0, 1:].sum()) == 0
+
+
+def test_tiny_dof_dim2_finite_weights_groupby_and_batches():
+    """Tiny-DOF fits (dim <= 2: 6 cells, 6-cell groupby state, 500 cells in 100 batches of 5) must stay finite."""
+    import anndata as ad
+    import pandas as pd
+
+    rng = np.random.default_rng(4321)
+    # (a) 6 cells, no batches (continuous & count)
+    X6 = rng.normal(loc=5.0, scale=1.0, size=(6, 20)).astype(np.float32)
+    r6 = Nomos(device="cpu", seed=42).fit(X6, tf_names=[f"G{i}" for i in range(4)], gene_names=[f"G{i}" for i in range(20)], compute_fdr=False)
+    assert np.all(np.isfinite(r6.weights)), "6-cell continuous fit produced NaN weights"
+
+    # (b) groupby with a 6-cell state
+    Xgb = rng.poisson(2.0, size=(66, 20)).astype(np.float32)
+    obs = pd.DataFrame({"state": ["A"] * 60 + ["B"] * 6})
+    adata = ad.AnnData(X=Xgb, obs=obs, var=pd.DataFrame(index=[f"G{i}" for i in range(20)]))
+    m_gb = Nomos(device="cpu", seed=42)
+    r_gb = m_gb.fit(adata, tf_names=["G0", "G1", "G2", "G3"], groupby="state", compute_fdr=False)
+    assert np.all(np.isfinite(r_gb.weights))
+    assert np.all(np.isfinite(r_gb.cell_state_regulons("B"))), "6-cell groupby state produced NaN weights"
+    shift_b = m_gb.simulate_perturbation({"G0": 1.0}, state="B")
+    assert np.all(np.isfinite(shift_b.to_numpy()))
+
+    # (c) 500 cells in 100 batches of 5 (dim <= 2)
+    Xb = rng.poisson(2.0, size=(500, 20)).astype(np.float32)
+    batch = np.repeat(np.arange(100), 5)
+    rb = Nomos(device="cpu", seed=42).fit(Xb, tf_names=[f"G{i}" for i in range(4)], gene_names=[f"G{i}" for i in range(20)], batch_key=batch, compute_fdr=False)
+    assert np.all(np.isfinite(rb.weights)), "500 cells in 100 batches of 5 produced NaN weights"
+
+
+def test_perturbation_depth_mismatch_null_zero_fp_raw_and_log1p():
+    """Depth-stratified Hoeffding-MGF perturbation FDR must yield 0 FP at 0.5x and 1.43x arm depth on raw & log1p."""
+    from scipy import sparse
+
+    rng = np.random.default_rng(7741)
+    nc, nz, arms, g = 2500, 250, 6, 400
+    n_tot = nc + arms * nz
+    depths = np.exp(rng.normal(np.log(2000.0), 0.35, size=(n_tot, 1)))
+    p = rng.lognormal(0.0, 1.0, size=g)
+    p /= p.sum()
+    Y0 = rng.poisson(depths * p[None, :]).astype(np.int64)
+    tf = list(range(arms))
+    names = [f"G{i}" for i in range(g)]
+    lab = np.array(["control"] * nc + [names[k] for k in range(arms) for _ in range(nz)], dtype=object)
+    # Knock down each arm's own TF so delivery gate passes
+    for k in range(arms):
+        q = np.where(lab == names[k])[0]
+        Y0[q, k] = rng.binomial(Y0[q, k], 0.05)
+
+    for th_a, th_c in [(0.5, 1.0), (1.0, 0.7)]:
+        Y = Y0.copy()
+        if th_a < 1.0:
+            Y[nc:] = rng.binomial(Y[nc:], th_a)
+        if th_c < 1.0:
+            Y[:nc] = rng.binomial(Y[:nc], th_c)
+        s_raw = Nomos(device="cpu", seed=42).fit(
+            sparse.csr_matrix(Y.astype(np.float32)),
+            tf_names=[names[k] for k in tf],
+            gene_names=names,
+            perturbation_key=lab,
+            control_label="control",
+            compute_fdr=True,
+        ).selected
+        assert int(s_raw.sum()) == 0, f"Raw depth mismatch ({th_a}/{th_c}) leaked {int(s_raw.sum())} FP"
+
+        row_s = np.maximum(Y.sum(axis=1, keepdims=True), 1.0)
+        Z_log = np.log1p(1e4 * Y / row_s).astype(np.float32)
+        s_log = Nomos(device="cpu", seed=42).fit(
+            sparse.csr_matrix(Z_log),
+            tf_names=[names[k] for k in tf],
+            gene_names=names,
+            perturbation_key=lab,
+            control_label="control",
+            compute_fdr=True,
+        ).selected
+        assert int(s_log.sum()) == 0, f"log1p depth mismatch ({th_a}/{th_c}) leaked {int(s_log.sum())} FP"
+
+
+def test_observational_fdr_no_qglob_saturation_cliff():
+    """Removing q_glob saturation must recover all 300 true links on 25x500 (above old 223 cliff) with 0 FP."""
+    rng = np.random.default_rng(1012)
+    n, g, t, k = 3000, 500, 25, 12
+    Z = rng.normal(size=(n, t))
+    T = np.zeros((t, g), dtype=bool)
+    for a_ in range(t):
+        T[a_, t + k * a_ : t + k * a_ + k] = True
+    X = np.hstack([Z, 0.6 * (Z @ T[:, t:].astype(float)) + rng.normal(size=(n, g - t))]).astype(np.float32)
+    s = Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(t)), compute_fdr=True).selected
+    assert int((s & T).sum()) == t * k, f"Expected {t * k} TP, got {int((s & T).sum())}"
+    assert int((s & ~T).sum()) == 0, f"Unexpected FP: {int((s & ~T).sum())}"
+
+
+def test_wide_multidonor_dual_no_kconf_collapse():
+    """Wide multi-donor Dual (N < G, gn > 4,096) pure null must keep K_conf == 0 and 0 calls."""
+    rng = np.random.default_rng(2025)
+    n, g, t = 400, 4200, 20
+    X = rng.normal(size=(n, g)).astype(np.float32)
+    batch = np.repeat(np.arange(20), 20)
+    r = Nomos(device="cpu", seed=42).fit(
+        X, tf_names=[f"G{i}" for i in range(t)], gene_names=[f"G{i}" for i in range(g)], batch_key=batch, compute_fdr=True
+    )
+    assert int(r.diagnostics.get("K_conf", -1)) == 0, f"Spurious K_conf={r.diagnostics.get('K_conf')}"
+    assert int(r.selected.sum()) == 0
+
+
+def test_row_permutation_invariance_1024_to_4096_sparse_counts():
+    """Row shuffling in the 1,024 < N <= 4,096 band preserves weights to < 1e-6 for both G > 256 and G <= 256."""
+    for g, rate_s in ((500, 2.0), (100, 0.5)):
+        rng = np.random.default_rng(456 + g)
+        n, t = 2000, 10
+        u = rng.normal(size=(n, t))
+        rate = np.ones((n, g), dtype=np.float64)
+        rate[:, :t] *= np.exp(0.6 * u)
+        rate[:, t : t + 20] *= np.exp(0.6 * u[:, :1])
+        X = rng.poisson(rate_s * rate).astype(np.float32)
+        w0 = Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(t)), compute_fdr=False).weights
+        for s_i in range(3):
+            pm = np.random.default_rng(700 + g + s_i).permutation(n)
+            ws = Nomos(device="cpu", seed=42).fit(X[pm], tf_names=list(range(t)), compute_fdr=False).weights
+            assert float(np.max(np.abs(ws - w0))) < 1e-6, f"G={g} max|dW|={float(np.max(np.abs(ws - w0)))}" 
+
+
+def test_dual_primal_125_module_spike_cap_parity():
+    """Dual and Primal spike caps must both be 96 so 125-module Dual and forced Primal match to < 1e-5."""
+    import nomos._response as nr
+    import torch
+
+    rng = np.random.default_rng(999)
+    n, g, t = 520, 640, 15
+    H = rng.normal(size=(n, 125))
+    L = np.zeros((g, 125))
+    for m_i in range(125):
+        L[15 + m_i * 5 : 15 + (m_i + 1) * 5, m_i] = 2.5
+    Z = torch.as_tensor(H @ L.T + 0.4 * rng.normal(size=(n, g)), dtype=torch.float64)
+    Z = (Z - Z.mean(0, keepdim=True)) / Z.std(0, keepdim=True).clamp_min(1e-6)
+    G_mat = Z.T @ Z
+    tf_t = torch.arange(t, dtype=torch.long)
+    act = torch.ones(g, dtype=torch.bool)
+    c_d, _ = nr._loo_gcv_lava_gram(Z, act, tf_t, n, torch.device("cpu"))
+    c_p, _ = nr._loo_gcv_lava_gram(("primal_gram", G_mat), act, tf_t, n, torch.device("cpu"))
+    rel = float(torch.linalg.norm(c_d - c_p).item() / torch.linalg.norm(c_p).clamp_min(1e-12).item())
+    assert rel < 1e-5, f"125-module Dual vs Primal mismatch: rel={rel}"
+
+
+def test_perturbation_depth_mismatch_normalized_tpm_sd_ambient_jittered():
+    """Smooth depth proxy controls 0.5x arm-depth null across TPM, SD-scaled, ambient-corrected, and 1e-5-jittered inputs."""
+    rng = np.random.default_rng(4242)
+    n_ctl, n_arms, nz, g = 800, 4, 120, 400
+    n_tot = n_ctl + n_arms * nz
+    L = np.exp(rng.normal(np.log(800.0), 0.6, size=(n_tot, 1)))
+    sh = rng.lognormal(0.0, 1.0, size=(1, g))
+    sh /= sh.sum()
+    X = rng.poisson(L * sh).astype(np.float64)
+    X[n_ctl:] = rng.binomial(X[n_ctl:].astype(np.int64), 0.5).astype(np.float64)
+    for k in range(n_arms):
+        X[n_ctl + k * nz : n_ctl + (k + 1) * nz, k] = 0.0
+    pert = np.array(["control"] * n_ctl + [f"G{k}" for k in range(n_arms) for _ in range(nz)], dtype=object)
+    genes = [f"G{i}" for i in range(g)]
+    tfs = genes[:n_arms]
+
+    s = np.maximum(X.sum(1, keepdims=True), 1.0)
+    X_ln = np.log1p(1e4 * X / s)
+    X_jit = X_ln * (1.0 + 1e-5 * rng.normal(size=X_ln.shape)) * (X_ln > 0.0)
+    gl = rng.lognormal(0.0, 0.7, size=(1, g))
+    rpk = X / gl
+    X_tpm = 1e6 * rpk / np.maximum(rpk.sum(1, keepdims=True), 1e-12)
+    X_sd = X_ln / np.maximum(X_ln.std(0, keepdims=True), 1e-6)
+    X_amb_raw = np.maximum(X - 0.05 * X.sum(1, keepdims=True) * sh, 0.0)
+    X_amb = np.log1p(1e4 * X_amb_raw / np.maximum(X_amb_raw.sum(1, keepdims=True), 1.0))
+
+    for lbl, Xin in [("jit1e5", X_jit), ("tpm", X_tpm), ("log1p_tpm", np.log1p(X_tpm)), ("sd_scaled", X_sd), ("ambient", X_amb)]:
+        res = Nomos(device="cpu", seed=42).fit(
+            Xin.astype(np.float32), tf_names=tfs, gene_names=genes, perturbation_key=pert, control_label="control", compute_fdr=True
+        )
+        fp = int(res.selected[:, n_arms:].sum())
+        assert fp == 0, f"Expected 0 FP on {lbl} 0.5x arm-depth null, got {fp}"
+
+
+def test_readme_quickstart_runs():
+    """Verify the exact README Quick Start API executes cleanly end-to-end."""
     import anndata as ad
 
-    for data_obj in (np.zeros((100, 0), dtype=np.float32), ad.AnnData(X=np.zeros((100, 0), dtype=np.float32))):
-        for tfs in (None, []):
-            with warnings.catch_warnings(record=True) as ws:
-                warnings.simplefilter("always")
-                res = nomos.Nomos(device="cpu", seed=42).fit(data_obj, tf_names=tfs, compute_fdr=True)
-            assert res.weights.shape == (0, 0)
-            assert res.selected is not None and res.selected.shape == (0, 0)
-            assert res.qvalues is not None and res.qvalues.shape == (0, 0)
-            assert any("0 columns" in str(w.message) for w in ws)
-            assert res.diagnostics.get("empty_input") is True
+    rng = np.random.default_rng(123)
+    X = rng.poisson(1.5, size=(120, 40)).astype(np.float32)
+    genes = [f"G{i}" for i in range(40)]
+    adata = ad.AnnData(X=X)
+    adata.var_names = genes
+    adata.obs["donor"] = np.repeat(["d1", "d2"], 60)
+    adata.obs["cell_type"] = np.tile(["T", "B"], 60)
+    tf_list = genes[:6]
 
-    rng = np.random.default_rng(11)
-    ad_m = ad.AnnData(
-        X=rng.normal(size=(120, 20)).astype(np.float32),
-        obsm={"X_meniscus": np.zeros((120, 0), dtype=np.float32)},
-    )
-    rm = nomos.Nomos(device="cpu", seed=42).fit(ad_m, tf_names=[0, 1, 2], compute_fdr=True)
-    assert rm.weights.shape == (3, 20)
-    assert int(rm.selected.sum()) == 0
+    res = Nomos().fit(adata, tf_names=tf_list, batch_key="donor", compute_fdr=True)
+    edges = res.regulons(fdr=0.05, top_k=50)
+    assert hasattr(edges, "columns") and set(["tf", "target", "weight", "qvalue"]).issubset(edges.columns)
+    res.to_anndata(adata)
+    assert "nomos" in adata.uns
 
-
-def test_perturbation_key_with_missing_values():
-    """Missing values (None, Categorical NaN, nullable string pd.NA, float64 NaN) warn and match clean fits."""
-    from nomos._solver import _sanitize_group_labels
-
-    rng = np.random.default_rng(101)
-    N_ctrl, N_pert, N_na, G = 80, 40, 20, 12
-    X = rng.normal(size=(N_ctrl + N_pert + N_na, G)).astype(np.float32)
-    X[N_ctrl : N_ctrl + N_pert, 0] -= 3.5; X[N_ctrl : N_ctrl + N_pert, 5] -= 3.0
-    genes, obs_idx = [f"G{i}" for i in range(G)], [f"c{i}" for i in range(N_ctrl + N_pert + N_na)]
-    clean_obj = np.array(["NT"] * N_ctrl + ["G0"] * N_pert, dtype=object)
-    assert _sanitize_group_labels(clean_obj) is clean_obj
-    with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
-        ref = nomos.Nomos(device="cpu", seed=42).fit(X[: N_ctrl + N_pert], gene_names=genes, tf_names=genes[:3], perturbation_key=clean_obj, control_label="NT", compute_fdr=False)
-    assert not [w for w in rec if "perturbation_key" in str(w.message)]
-    for col in (
-        np.array(["NT"] * N_ctrl + ["G0"] * N_pert + [None] * N_na, dtype=object),
-        pd.Categorical(["NT"] * N_ctrl + ["G0"] * N_pert + [np.nan] * N_na),
-        pd.Series(["NT"] * N_ctrl + ["G0"] * N_pert + [pd.NA] * N_na, index=obs_idx, dtype="string"),
-    ):
-        adata = ad.AnnData(X=X.copy(), obs=pd.DataFrame({"pert": col}, index=obs_idx), var=pd.DataFrame(index=genes))
-        with pytest.warns(UserWarning, match=f"Skipping {N_na} cells"):
-            res = nomos.Nomos(device="cpu", seed=42).fit(adata, tf_names=genes[:3], perturbation_key="pert", control_label="NT", compute_fdr=False)
-        np.testing.assert_allclose(res.weights, ref.weights, atol=1e-5)
-
-    f_genes, i_genes = ["1.0"] + genes[1:], ["1"] + genes[1:]
-    ref_f = nomos.Nomos(device="cpu", seed=42).fit(X[: N_ctrl + N_pert], gene_names=f_genes, tf_names=f_genes[:3], perturbation_key=np.array([0.0] * N_ctrl + [1.0] * N_pert), control_label=0, compute_fdr=False)
-    for col in (np.array([0.0] * N_ctrl + [1.0] * N_pert + [np.nan] * N_na), np.array([0.0] * N_ctrl + [1.0] * N_pert + [None] * N_na, dtype=object)):
-        with pytest.warns(UserWarning, match=f"Skipping {N_na} cells"):
-            res_f = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=f_genes, tf_names=f_genes[:3], perturbation_key=col, control_label=0, compute_fdr=False)
-        np.testing.assert_allclose(res_f.weights, ref_f.weights, atol=1e-5)
-    ref_i = nomos.Nomos(device="cpu", seed=42).fit(X[: N_ctrl + N_pert], gene_names=i_genes, tf_names=i_genes[:3], perturbation_key=np.array([0] * N_ctrl + [1] * N_pert), control_label=0.0, compute_fdr=False)
-    with pytest.warns(UserWarning, match=f"Skipping {N_na} cells"):
-        res_i = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=i_genes, tf_names=i_genes[:3], perturbation_key=np.array([0] * N_ctrl + [1] * N_pert + [None] * N_na, dtype=object), control_label=0.0, compute_fdr=False)
-    np.testing.assert_allclose(res_i.weights, ref_i.weights, atol=1e-5)
-    for bad_ctrl in (np.nan, pd.NA):
-        with pytest.raises(ValueError, match="missing"):
-            nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:3], perturbation_key=np.array(["NT"] * N_ctrl + ["G0"] * N_pert + [None] * N_na, dtype=object), control_label=bad_ctrl, compute_fdr=False)
+    res_ct = Nomos().fit(adata, tf_names=tf_list, groupby="cell_type", batch_key="donor")
+    assert set(res_ct.state_names) == {"T", "B"} and len(res_ct.state_weights) == 2
+    act = res.cell_activity(adata)
+    assert act.shape == (120, 6)
+    delta = res.simulate_perturbation({tf_list[0]: -2.0})
+    assert delta.shape == (40,)
 
 
-def test_float_nan_and_pd_na_split_batch_keys_preserve_missing_stratum():
-    """float64 NaN and nullable pd.NA split_key/batch_key match an explicit string missing stratum."""
-    rng = np.random.default_rng(102)
-    genes = [f"G{i}" for i in range(25)]
-    X = rng.normal(size=(180, 25)).astype(np.float32)
-    for j in range(21):
-        X[:, 4 + j] += 2.0 * X[:, j % 4]
-    sp_ref = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:4], split_key=np.array(["__nomos_missing__"] * 100 + ["1.0"] * 80), compute_fdr=True)
-    assert sp_ref.qvalues is not None and sp_ref.selected is not None and int(sp_ref.selected.sum()) >= 10
-    for sp_col in (np.array([np.nan] * 100 + [1.0] * 80, dtype=np.float64), pd.Series([pd.NA] * 100 + ["1.0"] * 80, dtype="string")):
-        res_sp = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:4], split_key=sp_col, compute_fdr=True)
-        np.testing.assert_allclose(res_sp.weights, sp_ref.weights, atol=1e-5)
-        np.testing.assert_allclose(res_sp.qvalues, sp_ref.qvalues, atol=1e-5)
-        np.testing.assert_array_equal(res_sp.selected, sp_ref.selected)
-
-    X_bp = rng.normal(size=(160, 12)).astype(np.float32)
-    X_bp[40:80, 0] -= 3.5; X_bp[40:80, 5] -= 3.0
-    pert = np.array(["NT"] * 40 + ["G0"] * 40 + ["NT"] * 40 + ["G0"] * 40)
-    r_str = nomos.Nomos(device="cpu", seed=42).fit(X_bp, gene_names=genes[:12], tf_names=genes[:3], batch_key=np.array(["missing"] * 80 + ["1.0"] * 80), perturbation_key=pert, control_label="NT", compute_fdr=False)
-    for bk_col in (np.array([np.nan] * 80 + [1.0] * 80, dtype=np.float64), pd.Series([pd.NA] * 80 + ["1.0"] * 80, dtype="string")):
-        r_na = nomos.Nomos(device="cpu", seed=42).fit(X_bp, gene_names=genes[:12], tf_names=genes[:3], batch_key=bk_col, perturbation_key=pert, control_label="NT", compute_fdr=False)
-        assert r_na.weights[0, 5] > 0.35
-        np.testing.assert_allclose(r_na.weights, r_str.weights, atol=1e-5)
+def test_schur_cate_n_just_below_g_over_60m_fdr_off():
+    """Fit with G_det - T_det <= N < G_det and N * G_det > 60M must not crash when zm_ref is CPU-resident (FDR off)."""
+    import torch
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    rng = np.random.default_rng(7900)
+    n, g, t = 7900, 8000, 300
+    X = rng.normal(size=(n, g)).astype(np.float32)
+    res = Nomos(device=dev, seed=42).fit(X, tf_names=list(range(t)), compute_fdr=False)
+    w = np.asarray(res.weights)
+    assert w.shape == (t, g) and np.all(np.isfinite(w))
 
 
-def test_pseudotime_object_and_nullable_pd_na():
-    """Pseudotime columns containing pd.NA or None coerce missing entries to NaN without raising TypeError."""
-    rng = np.random.default_rng(103)
-    N, G = 120, 10
-    genes, obs_idx = [f"G{i}" for i in range(G)], [f"c{i}" for i in range(N)]
-    X = rng.normal(size=(N, G)).astype(np.float32)
-    pt_vals = np.linspace(0.0, 1.0, N)
-    pt_ref = pt_vals.copy(); pt_ref[-5:] = np.nan
-    ref = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:3], pseudotime=pt_ref, compute_fdr=False)
-    for col in (
-        pd.Series(list(pt_vals[:-5]) + [pd.NA] * 5, index=obs_idx, dtype=object),
-        pd.Series(list(pt_vals[:-5]) + [pd.NA] * 5, index=obs_idx, dtype="Float64"),
-        np.array(list(pt_vals[:-5]) + [None] * 5, dtype=object),
-    ):
-        adata = ad.AnnData(X=X.copy(), obs=pd.DataFrame({"pt": col}, index=obs_idx), var=pd.DataFrame(index=genes))
-        res = nomos.Nomos(device="cpu", seed=42).fit(adata, tf_names=genes[:3], pseudotime="pt", compute_fdr=False)
-        np.testing.assert_allclose(res.weights, ref.weights, atol=1e-5)
-    res_raw = nomos.Nomos(device="cpu", seed=42).fit(X, gene_names=genes, tf_names=genes[:3], pseudotime=np.array(list(pt_vals[:-5]) + [pd.NA] * 5, dtype=object), compute_fdr=False)
-    np.testing.assert_allclose(res_raw.weights, ref.weights, atol=1e-5)
+def test_schur_cate_n_just_below_g_over_60m_fdr_on():
+    """Fit with G_det - T_det <= N < G_det and N * G_det > 60M must complete cleanly with 0 false calls (FDR on)."""
+    import torch
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    rng = np.random.default_rng(7901)
+    n, g, t = 7900, 8000, 300
+    X = rng.normal(size=(n, g)).astype(np.float32)
+    res = Nomos(device=dev, seed=42).fit(X, tf_names=list(range(t)), compute_fdr=True)
+    w = np.asarray(res.weights)
+    assert w.shape == (t, g) and np.all(np.isfinite(w))
+    assert int(np.asarray(res.selected).sum()) == 0
 
 
-def test_canonical_row_fingerprints_and_order():
-    """Single-pass fingerprints and canonical order are invariant to shuffles, storage, duplicates, and batch_ids."""
-    from nomos._canonical import _gene_name_keys, canonical_row_fingerprints, canonical_row_order
-
-    rng = np.random.default_rng(7)
-    X = rng.poisson(1.5, size=(120, 35)).astype(np.float32)
-    # Leading, middle, and trailing empty rows plus exact duplicate rows
-    X = np.vstack([
-        np.zeros((2, 35), dtype=np.float32),
-        X[:50],
-        np.zeros((3, 35), dtype=np.float32),
-        X[50:],
-        X[:15],
-        np.zeros((2, 35), dtype=np.float32),
-    ])
-    N, G = X.shape
-    rperm, cperm = rng.permutation(N), rng.permutation(G)
-    genes = [f"gene_{j}" for j in range(G)]
-    ck = _gene_name_keys(genes, G)
-    ck_p = _gene_name_keys([genes[j] for j in cperm], G)
-
-    fp1_d, fp2_d = canonical_row_fingerprints(X, chunk_size=37)
-    fp1_s, fp2_s = canonical_row_fingerprints(sp.csr_matrix(X), chunk_size=53)
-    fp1_c, fp2_c = canonical_row_fingerprints(sp.csc_matrix(X), chunk_size=29)
-    fp1_coo, fp2_coo = canonical_row_fingerprints(sp.coo_matrix(X), chunk_size=41)
-    X_neg0 = X.astype(np.float64)
-    X_neg0[X_neg0 == 0.0] = -0.0
-    fp1_n0, fp2_n0 = canonical_row_fingerprints(X_neg0, chunk_size=41)
-    for a1, a2 in ((fp1_s, fp2_s), (fp1_c, fp2_c), (fp1_coo, fp2_coo), (fp1_n0, fp2_n0)):
-        np.testing.assert_array_equal(fp1_d, a1)
-        np.testing.assert_array_equal(fp2_d, a2)
-
-    # Explicit zeros and non-canonical CSR with duplicate (row, col) indices (without mutating caller)
-    X_ez = sp.csr_matrix(X)
-    X_ez.data[:4] = 0.0
-    fp1_ez, fp2_ez = canonical_row_fingerprints(X_ez, chunk_size=31)
-    fp1_ez_d, fp2_ez_d = canonical_row_fingerprints(X_ez.toarray(), chunk_size=31)
-    np.testing.assert_array_equal(fp1_ez, fp1_ez_d)
-    np.testing.assert_array_equal(fp2_ez, fp2_ez_d)
-
-    coo_base = sp.coo_matrix(X)
-    dup_rows = np.concatenate([coo_base.row, np.array([3, 3, 5, 5], dtype=coo_base.row.dtype)])
-    dup_cols = np.concatenate([coo_base.col, np.array([2, 2, 4, 4], dtype=coo_base.col.dtype)])
-    dup_data = np.concatenate([coo_base.data, np.array([2.0, -2.0, 1.5, 2.5], dtype=coo_base.data.dtype)])
-    X_noncanon = sp.csr_matrix((dup_data, (dup_rows, dup_cols)), shape=(N, G))
-    X_noncanon._has_canonical_format = False
-    nnz_before = X_noncanon.nnz
-    fp1_nc, fp2_nc = canonical_row_fingerprints(X_noncanon, chunk_size=43, col_keys=ck)
-    assert X_noncanon.nnz == nnz_before
-    fp1_nc_d, fp2_nc_d = canonical_row_fingerprints(X_noncanon.toarray(), chunk_size=43, col_keys=ck)
-    np.testing.assert_array_equal(fp1_nc, fp1_nc_d)
-    np.testing.assert_array_equal(fp2_nc, fp2_nc_d)
-
-    # Column-shuffle invariance (both without col_keys and with gene_names-derived col_keys)
-    fp1_cp, fp2_cp = canonical_row_fingerprints(X[:, cperm], chunk_size=47)
-    np.testing.assert_array_equal(fp1_d, fp1_cp)
-    np.testing.assert_array_equal(fp2_d, fp2_cp)
-    fp1_ck, fp2_ck = canonical_row_fingerprints(X, chunk_size=37, col_keys=ck)
-    fp1_ck_s, fp2_ck_s = canonical_row_fingerprints(sp.csr_matrix(X[:, cperm]), chunk_size=47, col_keys=ck_p)
-    np.testing.assert_array_equal(fp1_ck, fp1_ck_s)
-    np.testing.assert_array_equal(fp2_ck, fp2_ck_s)
-
-    # Row-shuffle invariance and canonical batch_ids mixing
-    batch_ids = np.arange(N, dtype=np.int64) % 3
-    fp1_b, fp2_b = canonical_row_fingerprints(X, chunk_size=37, col_keys=ck, batch_ids=batch_ids)
-    fp1_bp, fp2_bp = canonical_row_fingerprints(X[rperm], chunk_size=43, col_keys=ck, batch_ids=batch_ids[rperm])
-    np.testing.assert_array_equal(fp1_b[rperm], fp1_bp)
-    np.testing.assert_array_equal(fp2_b[rperm], fp2_bp)
-    # Two all-zero rows in different batches get distinct fingerprints
-    assert (fp1_b[0], fp2_b[0]) != (fp1_b[1], fp2_b[1])
-
-    h1_0 = canonical_row_order(fp1_b, fp2_b, 3)[: N // 2]
-    h1_p = canonical_row_order(fp1_bp, fp2_bp, 3)[: N // 2]
-    np.testing.assert_array_equal(np.sort(fp1_b[h1_0]), np.sort(fp1_bp[h1_p]))
-    np.testing.assert_array_equal(np.sort(fp2_b[h1_0]), np.sort(fp2_bp[h1_p]))
+def _make_signed_arm_depth_panel(seed: int = 31, ratio: float = 0.5):
+    rng = np.random.default_rng(seed)
+    n_c, n_a, a_sz, g = 1800, 6, 200, 300
+    n_tot = n_c + n_a * a_sz
+    p_g = rng.lognormal(0.0, 0.9, size=g)
+    p_g /= p_g.sum()
+    L = 300.0 * np.exp(rng.normal(0.0, 0.4, size=n_tot))
+    L[n_c:] *= float(ratio)
+    X = rng.poisson(L[:, None] * p_g[None, :]).astype(np.float64)
+    cond = np.array(["control"] * n_tot, dtype=object)
+    for k in range(n_a):
+        r0 = n_c + k * a_sz
+        r1 = r0 + a_sz
+        cond[r0:r1] = f"G{k}"
+        X[r0:r1, k] = 0.0
+    s = np.maximum(X.sum(axis=1, keepdims=True), 1.0)
+    log1p = np.log1p(1e4 * X / s)
+    return X, log1p, cond, [f"G{i}" for i in range(n_a)], [f"G{i}" for i in range(g)]
 
 
-def test_row_order_invariance_mirror_fdr(tmp_path):
-    """Row permutations preserve Mirror e-BH FDR calls across seeds, counts, continuous, duplicates, and backed h5ad."""
-    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=1400, n_genes=180, n_tfs=18, seed=11)
-    N, G = Y.shape
-
-    for sd in (0, 1, 3):
-        perm = np.random.default_rng(100 + sd).permutation(N)
-        r0 = nomos.fit(sp.csr_matrix(Y), tf_names=tfs, gene_names=genes, device="cpu", seed=sd, compute_fdr=True)
-        rp = nomos.fit(sp.csr_matrix(Y[perm]), tf_names=tfs, gene_names=genes, device="cpu", seed=sd, compute_fdr=True)
-        assert int(r0.selected.sum()) >= 15
-        np.testing.assert_array_equal(r0.selected, rp.selected)
-        np.testing.assert_allclose(r0.weights, rp.weights, atol=1e-5)
-
-    for X_case in (np.log1p(Y * 4.0).astype(np.float32), np.vstack([Y, Y[:100], np.zeros((10, G), dtype=np.float32)])):
-        perm = np.random.default_rng(202).permutation(X_case.shape[0])
-        r0 = nomos.fit(X_case, tf_names=tfs, gene_names=genes, device="cpu", seed=5, compute_fdr=True)
-        rp = nomos.fit(X_case[perm], tf_names=tfs, gene_names=genes, device="cpu", seed=5, compute_fdr=True)
-        assert int(r0.selected.sum()) >= 15
-        np.testing.assert_array_equal(r0.selected, rp.selected)
-        np.testing.assert_allclose(r0.weights, rp.weights, atol=1e-5)
-
-    p0, p1 = tmp_path / "orig.h5ad", tmp_path / "shuf.h5ad"
-    perm_b = np.random.default_rng(303).permutation(N)
-    ad.AnnData(X=sp.csr_matrix(Y), var=pd.DataFrame(index=genes)).write_h5ad(p0)
-    ad.AnnData(X=sp.csr_matrix(Y[perm_b]), var=pd.DataFrame(index=genes)).write_h5ad(p1)
-    a0, a1 = ad.read_h5ad(p0, backed="r"), ad.read_h5ad(p1, backed="r")
-    try:
-        rb0 = nomos.fit(a0, tf_names=tfs, device="cpu", seed=0, compute_fdr=True)
-        rb1 = nomos.fit(a1, tf_names=tfs, device="cpu", seed=0, compute_fdr=True)
-        np.testing.assert_array_equal(rb0.selected, rb1.selected)
-        np.testing.assert_allclose(rb0.weights, rb1.weights, atol=1e-5)
-    finally:
-        a0.file.close()
-        a1.file.close()
-
-    cperm = np.random.default_rng(404).permutation(G)
-    inv_c = np.argsort(cperm)
-    rc0 = nomos.fit(Y, tf_names=tfs, gene_names=genes, device="cpu", seed=0, compute_fdr=True)
-    rc1 = nomos.fit(Y[:, cperm], tf_names=tfs, gene_names=[genes[i] for i in cperm], device="cpu", seed=0, compute_fdr=True)
-    np.testing.assert_array_equal(rc0.selected, rc1.selected[:, inv_c])
-    np.testing.assert_allclose(rc0.weights, rc1.weights[:, inv_c], atol=0.0)
+def test_perturbation_depth_null_one_negative_entry_no_switch():
+    """One negative entry (-0.001) in a log1p matrix must not disable depth stratification."""
+    _, log1p, cond, tfs, gns = _make_signed_arm_depth_panel(seed=31, ratio=0.5)
+    log1p_neg = log1p.copy()
+    log1p_neg[0, -1] = -0.001
+    r0 = Nomos(seed=42).fit(log1p.astype(np.float32), tf_names=tfs, gene_names=gns, perturbation_key=cond, control_label="control", compute_fdr=True)
+    r1 = Nomos(seed=42).fit(log1p_neg.astype(np.float32), tf_names=tfs, gene_names=gns, perturbation_key=cond, control_label="control", compute_fdr=True)
+    assert int(np.asarray(r0.selected).sum()) == 0
+    assert int(np.asarray(r1.selected).sum()) == 0
+    rel = float(np.linalg.norm(r1.weights[:, :-1] - r0.weights[:, :-1]) / max(np.linalg.norm(r0.weights[:, :-1]), 1e-12))
+    assert rel < 0.02, f"One -0.001 entry caused discontinuity on untouched columns: rel={rel}"
 
 
-def test_point_estimate_W_deterministic_across_seeds():
-    """Point-estimate W, cyclic flow, and copula/cloud subsamples stay invariant across seeds."""
-    from nomos._canonical import StreamingCanonicalTransform
-
-    rng = np.random.default_rng(77)
-    N, G, T = 700, 30, 5
-    # Strongly non-Gaussian cyclic TF feedback loop so cyclic flow (lam_cyc > 0) and cloud subsample (N > 512) both engage
-    E = rng.laplace(scale=1.0, size=(N, T))
-    W_cyc_true = np.zeros((T, T), dtype=np.float64)
-    W_cyc_true[0, 1] = 0.55
-    W_cyc_true[1, 2] = 0.55
-    W_cyc_true[2, 0] = -0.45
-    W_cyc_true[3, 4] = 0.50
-    Z_tf = E @ np.linalg.inv(np.eye(T) - W_cyc_true)
-    X = np.zeros((N, G), dtype=np.float32)
-    X[:, :T] = Z_tf.astype(np.float32)
-    B_tg = rng.normal(0.0, 0.4, size=(T, G - T))
-    X[:, T:] = (Z_tf @ B_tg + rng.normal(0.0, 0.7, size=(N, G - T))).astype(np.float32)
-    genes = [f"G{i}" for i in range(G)]
-    tfs = genes[:T]
-
-    r0 = nomos.fit(X, tf_names=tfs, gene_names=genes, device="cpu", seed=0, compute_fdr=False)
-    r42 = nomos.fit(X, tf_names=tfs, gene_names=genes, device="cpu", seed=42, compute_fdr=False)
-    assert r0.diagnostics["lam_cyc"] > 0.0
-    assert r0.diagnostics["lam_cyc"] == pytest.approx(r42.diagnostics["lam_cyc"], abs=1e-6)
-    assert float(np.max(np.abs(r0.weights - r42.weights))) <= 1e-6
-
-    # Copula knot subsampling (N > 8192) also uses a fixed salt independent of seed
-    X_big = rng.normal(size=(8300, 12)).astype(np.float32)
-    t0 = StreamingCanonicalTransform(seed=0).fit(X_big)
-    t42 = StreamingCanonicalTransform(seed=42).fit(X_big)
-    np.testing.assert_array_equal(t0.copula_mapper.q_x, t42.copula_mapper.q_x)
+def test_perturbation_depth_null_zscored_and_clipped():
+    """Z-scored (and clipped) log1p matrices under 0.5x/1.43x arm depth must produce 0 false calls."""
+    for ratio in (0.5, 1.43):
+        _, log1p, cond, tfs, gns = _make_signed_arm_depth_panel(seed=31, ratio=ratio)
+        sd = np.maximum(log1p.std(axis=0, keepdims=True), 1e-8)
+        z = (log1p - log1p.mean(axis=0, keepdims=True)) / sd
+        r = Nomos(seed=42).fit(z.astype(np.float32), tf_names=tfs, gene_names=gns, perturbation_key=cond, control_label="control", compute_fdr=True)
+        assert int(np.asarray(r.selected).sum()) == 0, f"zscore ratio={ratio} leaked calls"
+        rc = Nomos(seed=42).fit(np.clip(z, -10.0, 10.0).astype(np.float32), tf_names=tfs, gene_names=gns, perturbation_key=cond, control_label="control", compute_fdr=True)
+        assert int(np.asarray(rc.selected).sum()) == 0, f"clipped zscore ratio={ratio} leaked calls"
 
 
-def test_lazy_fingerprints_and_zero_pinned_arrays(monkeypatch):
-    """Fingerprints run lazily at most once per fit, skip when unnecessary, and never pin arrays on transform."""
-    import nomos._canonical as _canon
-    import nomos._solver as _solver
-
-    calls = []
-    orig_fp = _canon.canonical_row_fingerprints
-
-    def _spy_fp(*args, **kwargs):
-        calls.append(1)
-        return orig_fp(*args, **kwargs)
-
-    monkeypatch.setattr(_canon, "canonical_row_fingerprints", _spy_fp)
-    monkeypatch.setattr(_solver, "canonical_row_fingerprints", _spy_fp)
-
-    Y, genes, tfs, _ = _make_synthetic_counts(n_cells=200, n_genes=30, n_tfs=5, seed=19)
-
-    # 1. compute_fdr=False, N <= 512, balanced grouped split_key -> 0 fingerprint calls
-    grp = np.array(["A"] * 100 + ["B"] * 100)
-    m_grp = nomos.Nomos(device="cpu", seed=0)
-    m_grp.fit(Y, tf_names=tfs, gene_names=genes, split_key=grp, compute_fdr=False)
-    assert len(calls) == 0
-
-    # 2. compute_fdr=False, N <= 512, ungrouped with single TF (no cyclic/epistasis CV) -> 0 calls
-    calls.clear()
-    m_1tf = nomos.Nomos(device="cpu", seed=0)
-    m_1tf.fit(Y, tf_names=tfs[:1], gene_names=genes, compute_fdr=False)
-    assert len(calls) == 0
-
-    # 3. compute_fdr=True, N <= 512, ungrouped -> exactly 1 cached call across Mirror/cyclic/epistasis
-    calls.clear()
-    m_fdr = nomos.Nomos(device="cpu", seed=0)
-    m_fdr.fit(Y, tf_names=tfs, gene_names=genes, compute_fdr=True)
-    assert len(calls) == 1
-
-    # 4. StreamingCanonicalTransform never pins fingerprint arrays (small or large N)
-    tr_fit = m_fdr._internal_["transform"]
-    assert not hasattr(tr_fit, "_row_fp1") and not hasattr(tr_fit, "_row_fp2")
-    assert not any(
-        isinstance(v, np.ndarray) and v.dtype == np.uint64 and v.size == Y.shape[0]
-        for v in vars(tr_fit).values()
-    )
-
-    calls.clear()
-    tr_small = _canon.StreamingCanonicalTransform(seed=0).fit(Y)
-    assert len(calls) == 0
-    assert not hasattr(tr_small, "_row_fp1") and not hasattr(tr_small, "_row_fp2")
-
-    calls.clear()
-    X_big = np.random.default_rng(5).normal(size=(8300, 10)).astype(np.float32)
-    tr_big = _canon.StreamingCanonicalTransform(seed=0).fit(X_big)
-    assert len(calls) == 1
-    assert not hasattr(tr_big, "_row_fp1") and not hasattr(tr_big, "_row_fp2")
-    assert not any(
-        isinstance(v, np.ndarray) and v.dtype == np.uint64 and v.size == X_big.shape[0]
-        for v in vars(tr_big).values()
-    )
+def test_perturbation_depth_null_centered():
+    """Mean-centered log1p matrices under 0.5x/1.43x arm depth must produce 0 false calls."""
+    for ratio in (0.5, 1.43):
+        _, log1p, cond, tfs, gns = _make_signed_arm_depth_panel(seed=31, ratio=ratio)
+        mc = log1p - log1p.mean(axis=0, keepdims=True)
+        r = Nomos(seed=42).fit(mc.astype(np.float32), tf_names=tfs, gene_names=gns, perturbation_key=cond, control_label="control", compute_fdr=True)
+        assert int(np.asarray(r.selected).sum()) == 0, f"centered ratio={ratio} leaked calls"
 
 
-def test_small_group_cv_fallback_row_invariance():
-    """Single-group and <10-cell cv_group_mask fallbacks in cyclic & epistasis are row-order invariant."""
-    from nomos._canonical import StreamingCanonicalTransform
-    from nomos._solver import _cyclic_nongaussian_core, _fit_cv_epistasis_chunked
+def test_perturbation_depth_null_pearson_residuals():
+    """Pearson residual matrices under 0.5x/1.43x arm depth must produce 0 false calls."""
+    for ratio in (0.5, 1.43):
+        X, _, cond, tfs, gns = _make_signed_arm_depth_panel(seed=31, ratio=ratio)
+        rs = X.sum(axis=1, keepdims=True)
+        cs = X.sum(axis=0, keepdims=True)
+        mu = rs * cs / max(float(X.sum()), 1.0)
+        pr = np.clip((X - mu) / np.sqrt(np.maximum(mu + mu * mu / 100.0, 1e-6)), -np.sqrt(X.shape[0]), np.sqrt(X.shape[0]))
+        r = Nomos(seed=42).fit(pr.astype(np.float32), tf_names=tfs, gene_names=gns, perturbation_key=cond, control_label="control", compute_fdr=True)
+        assert int(np.asarray(r.selected).sum()) == 0, f"pearson_resid ratio={ratio} leaked calls"
 
-    rng = np.random.default_rng(91)
-    N, T, G = 600, 5, 30
-    E = rng.laplace(scale=1.0, size=(N, T))
-    W_true = np.zeros((T, T), dtype=np.float64)
-    W_true[0, 1] = 0.55
-    W_true[1, 2] = 0.55
-    W_true[2, 0] = -0.45
-    W_true[3, 4] = 0.50
-    Z_tf = (E @ np.linalg.inv(np.eye(T) - W_true)).astype(np.float32)
-    active_tf = np.ones(T, dtype=bool)
-    dev = torch.device("cpu")
-    perm = rng.permutation(N)
 
-    for bad_mask in (np.zeros(N, dtype=bool), np.arange(N) < 5):
-        W0, lam0 = _cyclic_nongaussian_core(Z_tf, active_tf, dev, seed=0, split_mask=bad_mask)
-        Wp, lamp = _cyclic_nongaussian_core(Z_tf[perm], active_tf, dev, seed=0, split_mask=bad_mask[perm])
-        W42, lam42 = _cyclic_nongaussian_core(Z_tf, active_tf, dev, seed=42, split_mask=bad_mask)
-        assert lam0 > 0.0
-        assert lam0 == pytest.approx(lamp, abs=1e-5)
-        assert lam0 == pytest.approx(lam42, abs=1e-6)
-        np.testing.assert_allclose(W0, Wp, atol=1e-5)
-        np.testing.assert_allclose(W0, W42, atol=1e-6)
+def test_signed_arm_depth_high_depth_pearson_400g_2k_umi():
+    """High-depth Pearson residuals (400 genes, 2,000 UMI, 0.5x / 1.43x / 1.0x arm depth) must give 0 FP."""
+    for seed in (11, 12):
+        for ratio in (0.5, 1.43, 1.0):
+            rng = np.random.default_rng(seed)
+            n_c, n_a, a_sz, g = 2500, 6, 250, 400
+            n_tot = n_c + n_a * a_sz
+            p_g = rng.lognormal(0.0, 0.9, size=g)
+            p_g /= p_g.sum()
+            L = 2000.0 * np.exp(rng.normal(0.0, 0.4, size=n_tot))
+            L[n_c:] *= float(ratio)
+            X = rng.poisson(L[:, None] * p_g[None, :]).astype(np.float64)
+            cond = np.array(["control"] * n_tot, dtype=object)
+            for k in range(n_a):
+                r0 = n_c + k * a_sz
+                cond[r0 : r0 + a_sz] = f"G{k}"
+                X[r0 : r0 + a_sz, k] = 0.0
+            rs = X.sum(axis=1, keepdims=True)
+            cs = X.sum(axis=0, keepdims=True)
+            mu = rs * cs / max(float(X.sum()), 1.0)
+            pr = np.clip((X - mu) / np.sqrt(np.maximum(mu + mu * mu / 100.0, 1e-6)), -np.sqrt(n_tot), np.sqrt(n_tot))
+            r = Nomos(seed=42).fit(pr.astype(np.float32), tf_names=[f"G{i}" for i in range(n_a)], gene_names=[f"G{i}" for i in range(g)], perturbation_key=cond, control_label="control", compute_fdr=True)
+            assert int(np.asarray(r.selected).sum()) == 0, f"high-depth Pearson seed={seed} ratio={ratio} leaked calls"
 
-    # Epistasis direct fallback under single-group and <10-cell split masks
-    X_epi = np.zeros((N, G), dtype=np.float32)
-    X_epi[:, :T] = Z_tf
-    inter1 = np.tanh(Z_tf[:, 0]) * np.tanh(Z_tf[:, 1])
-    inter2 = np.tanh(Z_tf[:, 2]) * np.tanh(Z_tf[:, 3])
-    X_epi[:, T:] = (
-        Z_tf @ rng.normal(0.0, 0.3, size=(T, G - T))
-        + rng.normal(0.0, 0.6, size=(N, G - T))
-    ).astype(np.float32)
-    X_epi[:, T : T + 10] += (inter1[:, None] * 0.9 + inter2[:, None] * -0.8).astype(np.float32)
-    tf_idx = np.arange(T, dtype=int)
-    tr0 = StreamingCanonicalTransform(seed=0).fit(X_epi, tf_indices=tf_idx, device=dev)
-    trp = StreamingCanonicalTransform(seed=0).fit(X_epi[perm], tf_indices=tf_idx, device=dev)
 
-    for bad_mask in (np.zeros(N, dtype=bool), np.arange(N) < 5):
-        e0 = _fit_cv_epistasis_chunked(X_epi, tr0, tf_idx, tr0.active_mask, dev, seed=7, cv_split_mask=bad_mask)
-        ep = _fit_cv_epistasis_chunked(X_epi[perm], trp, tf_idx, trp.active_mask, dev, seed=7, cv_split_mask=bad_mask[perm])
-        assert e0["gamma_epi"] > 0.1
-        assert e0["gamma_epi"] == pytest.approx(ep["gamma_epi"], abs=1e-5)
-        assert e0["r2_val"] == pytest.approx(ep["r2_val"], abs=1e-5)
+def test_signed_arm_depth_dense_shifted_and_one_neg():
+    """Dense log1p + one -0.001, X-q05, X-0.5*mean, log1p-q05, and -X under 0.5x/1.43x arm depth must give 0 FP."""
+    for ratio in (0.5, 1.43):
+        rng = np.random.default_rng(21)
+        n_c, n_a, a_sz, g = 1800, 6, 200, 300
+        n_tot = n_c + n_a * a_sz
+        p_g = rng.lognormal(0.0, 0.4, size=g)
+        p_g /= p_g.sum()
+        L = 10000.0 * np.exp(rng.normal(0.0, 0.35, size=n_tot))
+        L[n_c:] *= float(ratio)
+        X = rng.poisson(L[:, None] * p_g[None, :]).astype(np.float64)
+        cond = np.array(["control"] * n_tot, dtype=object)
+        for k in range(n_a):
+            r0 = n_c + k * a_sz
+            cond[r0 : r0 + a_sz] = f"G{k}"
+            X[r0 : r0 + a_sz, k] = 0.0
+        L1 = np.log1p(X)
+        L1_1neg = L1.copy()
+        L1_1neg[0, -1] = -0.001
+        tfs = [f"G{i}" for i in range(n_a)]
+        gns = [f"G{i}" for i in range(g)]
+        for nm, M in [
+            ("dense_log1p_1neg", L1_1neg),
+            ("x_minus_q05", X - np.quantile(X, 0.05, axis=0, keepdims=True)),
+            ("x_minus_0.5mean", X - 0.5 * X.mean(axis=0, keepdims=True)),
+            ("log1p_minus_q05", L1 - np.quantile(L1, 0.05, axis=0, keepdims=True)),
+            ("neg_x", -X),
+        ]:
+            r = Nomos(seed=42).fit(M.astype(np.float32), tf_names=tfs, gene_names=gns, perturbation_key=cond, control_label="control", compute_fdr=True)
+            assert int(np.asarray(r.selected).sum()) == 0, f"{nm} ratio={ratio} leaked calls"
 
-    # End-to-end nomos.fit with single-group and <10-cell split_key
-    genes = [f"G{i}" for i in range(G)]
-    tfs = genes[:T]
-    for sk in (np.array(["only_group"] * N), np.array(["tiny"] * 5 + ["rest"] * (N - 5))):
-        r0 = nomos.fit(X_epi, tf_names=tfs, gene_names=genes, split_key=sk, device="cpu", seed=7, compute_fdr=False)
-        rp = nomos.fit(X_epi[perm], tf_names=tfs, gene_names=genes, split_key=sk[perm], device="cpu", seed=7, compute_fdr=False)
-        assert r0.diagnostics["lam_cyc"] > 0.0
-        assert r0.diagnostics["gamma_epi"] > 0.1
-        np.testing.assert_allclose(r0.weights, rp.weights, atol=1e-5)
-        assert r0.diagnostics["lam_cyc"] == pytest.approx(rp.diagnostics["lam_cyc"], abs=1e-5)
-        assert r0.diagnostics["gamma_epi"] == pytest.approx(rp.diagnostics["gamma_epi"], abs=1e-5)
+
+def test_signed_arm_depth_mixed_planted_power_pearson_and_shifted():
+    """Mixed-sign planted effects at 0.5x/1.43x arm depth on high-depth Pearson & X-q05 recover >= 30/36 TP at single-seed FDP <= 0.10 (multi-seed mean ~3.6%)."""
+    for ratio in (0.5, 1.43):
+        rng = np.random.default_rng(77)
+        n_c, n_a, a_sz, g = 2500, 6, 250, 400
+        n_tot = n_c + n_a * a_sz
+        p_g = rng.lognormal(0.0, 0.6, size=g)
+        p_g /= p_g.sum()
+        L = 2000.0 * np.exp(rng.normal(0.0, 0.35, size=n_tot))
+        L[n_c:] *= float(ratio)
+        rate = L[:, None] * p_g[None, :]
+        cond = np.array(["control"] * n_tot, dtype=object)
+        tmask = np.zeros((n_a, g), dtype=bool)
+        for k in range(n_a):
+            r0 = n_c + k * a_sz
+            cond[r0 : r0 + a_sz] = f"G{k}"
+            rate[r0 : r0 + a_sz, k] *= 0.05
+            tgts = np.arange(n_a + k * 6, n_a + (k + 1) * 6)
+            rate[r0 : r0 + a_sz, tgts[:3]] *= 3.0
+            rate[r0 : r0 + a_sz, tgts[3:]] *= 0.30
+            tmask[k, tgts] = True
+        X = rng.poisson(rate).astype(np.float64)
+        rs = X.sum(axis=1, keepdims=True)
+        cs = X.sum(axis=0, keepdims=True)
+        mu = rs * cs / max(float(X.sum()), 1.0)
+        pr = np.clip((X - mu) / np.sqrt(np.maximum(mu + mu * mu / 100.0, 1e-6)), -np.sqrt(n_tot), np.sqrt(n_tot))
+        xq = X - np.quantile(X, 0.05, axis=0, keepdims=True)
+        tfs = [f"G{i}" for i in range(n_a)]
+        gns = [f"G{i}" for i in range(g)]
+        for nm, M in (("pearson", pr), ("x_minus_q05", xq)):
+            s = np.asarray(Nomos(seed=42).fit(M.astype(np.float32), tf_names=tfs, gene_names=gns, perturbation_key=cond, control_label="control", compute_fdr=True).selected)
+            tp = int((s & tmask).sum())
+            fp = int((s & ~tmask).sum())
+            fdp = fp / max(tp + fp, 1)
+            assert tp >= 30, f"{nm} ratio={ratio} low recall tp={tp}/36"
+            assert fdp <= 0.10, f"{nm} ratio={ratio} high FDP={fdp:.3f} (tp={tp}, fp={fp})"

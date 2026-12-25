@@ -36,13 +36,13 @@ if __name__ == "__main__":
         res = nomos.Nomos(device=device, seed=42).fit(X, tf_names=tfs, compute_fdr=True)
         if device == "cuda":
             torch.cuda.synchronize()
-            vram_mb = torch.cuda.max_memory_allocated() / 1e6
+            vram_mib = torch.cuda.max_memory_allocated() / (1024.0 ** 2)
         else:
-            vram_mb = 0.0
+            vram_mib = 0.0
         dt = time.perf_counter() - t0
         print(
-            f"N={N:>9,d} x G={G} (T={T}) | {device}: {dt:6.2f}s | peak_VRAM={vram_mb:6.1f} MB "
-            f"| K_conf={res.diagnostics['K_conf']} | finite={bool(np.isfinite(res.weights).all())}"
+            f"N={N:>9,d} x G={G} (T={T}) | {device}: {dt:6.2f}s | peak_VRAM={vram_mib:6.1f} MiB "
+            f"| dim={res.diagnostics.get('dim', 0)} | calls={int(res.selected.sum()) if res.selected is not None else 0} | finite={bool(np.isfinite(res.weights).all())}"
         )
         del X
         gc.collect()
