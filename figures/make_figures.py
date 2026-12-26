@@ -8,7 +8,7 @@ finding is checked against the numbers it rests on.
 
     python3 figures/make_figures.py
 
-reads figures_v240_provenance.json from the folder this script is in and writes there;
+reads figures_v250_provenance.json from the folder this script is in and writes there;
 --provenance and --out-dir change either.
 
 Writes fig1_nomos_benchmark_plate and fig2_nomos_scaling_calibration as 300-dpi PNG and
@@ -30,14 +30,14 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import Rectangle
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter, NullLocator
 
-NEW, MID, OLD, INC = "#22337F", "#5B8DD6", "#A3A8B0", "#E0921A"
+NEW, MID, OLD, INC = "#22337F", "#5B8DD6", "#8E949E", "#E0921A"
 MID_TXT, OLD_TXT, INC_TXT, BAD = "#2F62AD", "#5F646D", "#8F5B08", "#B83227"
 INK, MUTED, RULE, BAND, CLEAR = "#1E1E1E", "#565B64", "#C9CDD4", "#F4F5F8", "#E9ECF6"
 FS, FS_SMALL, FS_TITLE = 8.4, 7.8, 9.8
 TIE = 0.02  # an accuracy within 2% of the best incumbent counts as a tie
 
-RUNS = {"new": "v2_4_0", "mid": "v2_2_0", "old": "v2_1_3"}
-NAME = {"new": "v2.4.0", "mid": "v2.2.0", "old": "v2.1.3"}
+RUNS = {"new": "v2_5_0", "mid": "v2_4_0", "old": "v2_2_0"}
+NAME = {"new": "v2.5.0", "mid": "v2.4.0", "old": "v2.2.0"}
 TONE = {"new": NEW, "mid": MID_TXT, "old": OLD_TXT}
 
 GROUPS = [
@@ -77,6 +77,8 @@ class Results:
         self.ids = [k for _, ks in GROUPS for k in ks]
         self.real = [k for k in self.ids if k not in SIMULATED]
         self.gpu = d["hardware"].split()[1]
+        self.gib = {r: x["peak_vram_gib"] if "peak_vram_gib" in x else x["peak_vram_mb"] / 1024 for r, x in self.run.items()}
+        self.wall = {r: sum(x["wall_sec"] for x in run["per_dataset"].values()) for r, run in self.run.items()}
         for r in self.run.values():
             assert set(r["per_dataset"]) == set(self.ids) == set(self.best)
         self._check()
@@ -110,6 +112,10 @@ class Results:
                 assert abs(self.mean(r, metric) - data["summary"][field]) < 2e-4, (r, field)
             for metric, field in (("epr", "wtl_epr_vs_best_inc"), ("auprc_ratio", "wtl_apr_vs_best_inc")):
                 assert "/".join(map(str, self.tally(metric, r))) == data["summary"][field], (r, field)
+            stored = data["open13_fit_wall_sec"] if "open13_fit_wall_sec" in data else data["fit_wall_total_s"]
+            assert abs(self.wall[r] - stored) < 0.2, r
+            assert all(self.v(r, k, "dir_n_pairs") == n for k, n in self.d["dir_n_pairs_all13"].items())
+        assert abs(self.mean("new", "dir_acc", self.real) - self.run["new"]["summary"]["real7_dir_acc"]) < 2e-4
         for k in self.ids:
             ok = {m: r for m, r in self.inc[k]["methods"].items() if r["status"] == "ok"}
             assert ok and {r["status"] for r in self.inc[k]["methods"].values()} <= {"ok", "timeout"}
@@ -196,20 +202,22 @@ class Page:
             x = t.get_window_extent(r).x1 / self.fig.dpi + gap
 
 
-def m_new(ax, x, y, s=30, **kw):
-    ax.scatter(x, y, s=s, color=NEW, edgecolor="white", linewidth=0.5, zorder=6, clip_on=False, **kw)
+def m_new(ax, x, y, s=24, **kw):
+    ax.scatter(x, y, s=s, color=NEW, edgecolor="white", linewidth=0.4, zorder=6, clip_on=False, **kw)
 
 
-def m_mid(ax, x, y, s=62, **kw):
-    ax.scatter(x, y, s=s, facecolor="none", edgecolor=MID, linewidth=1.5, zorder=4, clip_on=False, **kw)
+def m_mid(ax, x, y, s=54, **kw):
+    ax.scatter(x, y, s=s, facecolor="none", edgecolor=MID, linewidth=1.5, zorder=5.6, clip_on=False, **kw)
 
 
-def m_old(ax, x, y, s=26, **kw):
-    ax.scatter(x, y, s=s, marker="s", color=OLD, edgecolor="white", linewidth=0.5, zorder=5.5, clip_on=False, **kw)
+def m_old(ax, x, y, s=92, **kw):
+    """An open square around the ring, so that three equal values are all visible."""
+    ax.scatter(x, y, s=s, marker="s", facecolor="none", edgecolor=OLD, linewidth=1.1, zorder=5.4, clip_on=False, **kw)
 
 
-def m_inc(ax, x, y, s=46, **kw):
-    ax.scatter(x, y, s=s, marker="D", color=INC, edgecolor="white", linewidth=0.7, zorder=5, clip_on=False, **kw)
+def m_inc(ax, x, y, s=190, **kw):
+    """A tick taller than the other marks: the bar to beat, visible where a version ties with it."""
+    ax.scatter(x, y, s=s, marker="|", color=INC, linewidth=2.4, zorder=5.8, clip_on=False, **kw)
 
 
 MARK = {"new": m_new, "mid": m_mid, "old": m_old}
@@ -266,21 +274,20 @@ def fig1_datasets(pg, R, x, y, unit=0.228):
         log_ticks(ax.xaxis, ticks); ax.set_xlabel(f"{label}, fold over random (log scale)", labelpad=3)
     n = len(R.ids)
     (w, t, l), (aw, at, al) = R.tally("epr"), R.tally("auprc_ratio")
-    mw, mt, ml = R.tally("auprc_ratio", "mid")
-    assert t == at == 0
+    (mw, mt, ml), (maw, mat, mal) = R.tally("epr", "mid"), R.tally("auprc_ratio", "mid")
+    assert l == 0 and w + t == n and mt == ml == mat == 0
     gain = [R.v("new", k, "epr") - R.best[k]["best_epr"] for k in R.ids]
     lo, hi = boot_mean_ci(gain)
-    pg.title(x, y - 0.5, "A", f"Beats the best incumbent on {f'all {n}' if w == n else w} benchmarks for early precision, "
-             f"and on {aw} of {n} for AUPRC",
+    pg.title(x, y - 0.5, "A", f"Early precision beats the best incumbent on {w} of {n} benchmarks and ties on the other {t}",
              f"Mean early precision ratio {R.mean('new', 'epr'):.1f} against {np.mean([R.best[k]['best_epr'] for k in R.ids]):.1f} "
-             f"for the best incumbent on each dataset: mean gain {signed(np.mean(gain))} (95% CI {lo:.1f} to {hi:.1f}).",
-             f"On AUPRC, {some(aw, 'win', 'wins')} and {some(al, 'loss', 'losses')}; v2.2.0 had {mw} wins, "
-             f"{some(mt, 'tie', 'ties')} and {some(ml, 'loss', 'losses')}.")
+             f"for the best incumbent on each dataset: mean gain {signed(np.mean(gain))} (95% CI {lo:.1f} to {hi:.1f}). Tie: within {100 * TIE:.0f}%.",
+             f"On AUPRC, {some(aw, 'win', 'wins')}, {some(at, 'tie', 'ties')} and {some(al, 'loss', 'losses')}. v2.4.0 won all {mw} on early precision, "
+             f"and {maw} on AUPRC with {some(mal, 'loss', 'losses')}.")
     return y + H
 
 
 def dumbbell(ax, yy, val, name, fmt, pw, shift=0.0):
-    """One row: v2.1.3, v2.2.0 and v2.4.0 on an axis, with the last two printed at the right."""
+    """One row: three versions on an axis, with the last two printed at the right."""
     tr, up = ax.get_yaxis_transform(), val["new"] >= val["mid"]
     ax.plot([val["mid"], val["new"]], [yy, yy], color=NEW if up else BAD, lw=2.4, alpha=0.32, solid_capstyle="butt", zorder=2)
     for r in ("old", "mid", "new"):
@@ -325,13 +332,12 @@ def fig1_direction(pg, R, x, y, w, unit=0.205):
     ax.set_xticks([0.4, 0.6, 0.8, 1.0])
     ax.set_xlabel("Share of links pointed the right way", labelpad=3)
     below = {r: sum(R.v(r, k, "dir_acc") < 0.5 for k in R.real) for r in RUNS}
-    gain, ci = R.change("dir_acc", R.real).mean(), boot_mean_ci(R.change("dir_acc", R.real))
-    level = {r: R.mean(r, "dir_acc", R.real) for r in RUNS}
-    assert below["new"] == 0 < below["mid"] and ci[0] > 0 and level["mid"] < level["new"] < level["old"]
-    pg.title(x, y - 0.74, "B", f"Direction above chance on all {len(R.real)} real datasets",
+    real, sim = R.change("dir_acc", R.real).mean(), R.change("dir_acc", SIMULATED).mean()
+    assert below["new"] == below["mid"] == 0 < below["old"] and real < 0 < sim
+    pg.title(x, y - 0.74, "B", f"Direction stays above chance on all {len(R.real)} real sets",
              f"95% CI (thin line) clears chance on {clear} of {len(R.real)}. v2.2.0 was",
-             f"below chance (red zone) on {below['mid']}. Mean gain {gain:.2f} (95% CI",
-             f"{ci[0]:.2f} to {ci[1]:.2f}), just short of v2.1.3's {level['old']:.2f}")
+             f"below chance (red zone) on {below['old']}. Since v2.4.0 the mean",
+             f"slips {-real:.3f} on real data and gains {sim:.3f} on simulated.")
     return y + H
 
 
@@ -350,12 +356,12 @@ def fig1_marrow(pg, R, x, y, w, unit=0.205):
             dumbbell(ax, i + 0.5, val[m], name, fmt, pw)
         ax.set_xticks(ticks); ax.set_xlabel(label, labelpad=2)
         y0 += len(rows) * unit + gap
-    for m in ("auprc_ratio", "auroc"):
-        assert val[m]["mid"] < val[m]["old"] < val[m]["new"], m
-    assert val["epr"]["new"] < val["epr"]["mid"] < val["epr"]["old"] and val["wR_epr"]["new"] < val["wR_epr"]["mid"]
-    pg.title(x, y - 0.5, "D", "Bone marrow: AUPRC and AUROC recover",
-             "Both now pass v2.1.3. Early precision does not, and",
-             "early precision per regulator falls from v2.2.0")
+    up = [m for m, v in val.items() if v["new"] > v["mid"]]
+    reg = val["wR_epr"]
+    assert set(val) - set(up) == {"wT_auroc"} and reg["mid"] < reg["old"] < reg["new"]
+    pg.title(x, y - 0.5, "D", f"Bone marrow: {len(up)} of {len(val)} ranking measures rise",
+             "Early precision per regulator, down in v2.4.0, now passes",
+             f"v2.2.0 ({reg['new']:.1f} against {reg['old']:.1f}). AUROC per target slips.")
     return y0 - gap
 
 
@@ -363,7 +369,7 @@ GAIN_MAP = LinearSegmentedColormap.from_list("gain", ["#A62B20", "#E9A79F", "#FF
 
 
 def fig1_changes(pg, R, x, y, w, unit=0.228):
-    """C: v2.4.0 minus v2.2.0 on every dataset and measure, then the means of all three versions."""
+    """C: v2.5.0 minus v2.4.0 on every dataset and measure, then the means of all three versions."""
     lab, gap = 1.36, 0.08
     cw = (w - lab - gap) / 8
     cols = [(m, f, h, lab + i * cw, True) for i, (m, f, h) in enumerate(FOLD)]
@@ -386,7 +392,7 @@ def fig1_changes(pg, R, x, y, w, unit=0.228):
             for m, _, _, x0, rel in cols:
                 a, b = R.v("mid", k, m), R.v("new", k, m)
                 val = 100 * (b / a - 1) if rel else 100 * (b - a)
-                shade = np.clip(val / (30 if rel else 15), -1, 1)
+                shade = np.clip(val / (30 if rel else 10), -1, 1)
                 ax.add_patch(Rectangle((x0 + 0.01, yy + 0.01), cw - 0.02, unit - 0.02, fc=GAIN_MAP(0.5 + shade / 2), ec="#E3E5EA",
                                        lw=0.4))
                 ax.text(x0 + cw / 2, yy + unit / 2, signed(val, 0 if abs(val) >= 9.95 else 1), ha="center",
@@ -401,25 +407,27 @@ def fig1_changes(pg, R, x, y, w, unit=0.228):
                 fontweight="bold" if r == "new" else "normal")
         for m, _, _, x0, rel in cols:
             worse = r == "new" and R.mean("new", m) < R.mean("mid", m)
-            ax.text(x0 + cw / 2, yy + unit / 2 + 0.02, f"{R.mean(r, m):.{1 if rel else 3}f}", ha="center", va="center_baseline",
+            ax.text(x0 + cw / 2, yy + unit / 2 + 0.02, f"{R.mean(r, m):.{2 if rel else 3}f}", ha="center", va="center_baseline",
                     fontsize=FS_SMALL, color=BAD if worse else TONE[r], fontweight="bold" if r == "new" else "normal")
         yy += unit
     ci = {m: boot_mean_ci(R.change(m)) for m, *_ in cols}
-    assert ci["dir_acc"][0] > 0 and all(ci[m][0] < 0 < ci[m][1] for m in ("epr", "auprc_ratio", "auroc"))
-    drop = -R.change("wT_auroc").mean()
-    assert drop > 0
-    pg.title(x, y - 0.5, "C", "Against v2.2.0: better direction, level accuracy overall",
-             f"Mean early precision {signed(R.change('epr').mean())} (95% CI {signed(ci['epr'][0], 1)} to {signed(ci['epr'][1], 1)}); "
-             f"AUROC per target falls {drop:.3f}.",
-             "Blue: v2.4.0 better than v2.2.0; red: worse.")
+    rises = [k for k in R.ids if R.v("new", k, "auprc_ratio") > R.v("mid", k, "auprc_ratio")]
+    dream5 = GROUPS[1][1]
+    assert set(R.ids) - set(rises) == set(dream5) and all(R.v("new", k, "epr") < R.v("mid", k, "epr") for k in dream5)
+    assert ci["auprc_ratio"][0] > 0 and all(ci[m][0] < 0 < ci[m][1] for m in ci if m != "auprc_ratio")
+    a, e = ci["auprc_ratio"], ci["epr"]
+    pg.title(x, y - 0.5, "C", f"Since v2.4.0, AUPRC rises on {len(rises)} of {len(R.ids)} but DREAM5 slips",
+             f"Mean AUPRC ratio {signed(R.change('auprc_ratio').mean(), 2)} (95% CI {signed(a[0], 2)} to {signed(a[1], 2)}). Early precision "
+             f"{signed(R.change('epr').mean(), 2)} ({signed(e[0], 2)} to",
+             f"{signed(e[1], 2)}) and the other means could be noise. Blue: v2.5.0 better; red: worse.")
     return y + H
 
 
 def make_fig1(R):
     pg = Page(9.0, 12.56)
     x, n_inc = 0.14, len(next(iter(R.inc.values()))["methods"])
-    pg.text(x, 0.3, f"nomos v2.4.0 on {len(R.ids)} open gene-network benchmarks", fontsize=13, fontweight="bold")
-    pg.key(x + 0.01, 0.56, [(m_new, "nomos v2.4.0", NEW), (m_mid, "nomos v2.2.0", MID_TXT), (m_old, "nomos v2.1.3", OLD_TXT),
+    pg.text(x, 0.3, f"nomos v2.5.0 on {len(R.ids)} open gene-network benchmarks", fontsize=13, fontweight="bold")
+    pg.key(x + 0.01, 0.56, [(m_new, "nomos v2.5.0", NEW), (m_mid, "nomos v2.4.0", MID_TXT), (m_old, "nomos v2.2.0", OLD_TXT),
                             (m_inc, f"Best incumbent on each dataset (of {n_inc}; some timed out)", INC_TXT)])
     bottom = fig1_datasets(pg, R, x, 1.52)
     y2, left = bottom + 1.48, 3.62
@@ -506,84 +514,116 @@ def fig2_core(pg, R, x, y, w):
     """A: false calls where no links exist, and calls that change when the same data are run again."""
     lab, cw = 2.42, 0.47
     rows, st = core_nulls(R), R.d["nonvacuous_dream5_net1_c2_c3"]
-    old = st["v2_1_3"]
-    flips = [("Five random seeds", old["c3_5seed_dream5_net1"]["max_flips"], *[max(st[t]["seed_flips"]) for t in ("v2_2_0", "v2_4_0")]),
-             ("Cells shuffled", old["c2_row_shuffle_dream5_net1"]["flips"], *[st[t]["row_flips"] for t in ("v2_2_0", "v2_4_0")]),
-             ("Genes shuffled", old["c2_col_shuffle_dream5_net1"]["flips"], *[st[t]["col_flips"] for t in ("v2_2_0", "v2_4_0")])]
+    order = ("old", "mid", "new")
+    flips = [(name, [max(v) if isinstance(v, list) else v for v in (st[RUNS[r]][key] for r in order)])
+             for name, key in (("Five random seeds", "seed_flips"), ("Cells shuffled", "row_flips"), ("Genes shuffled", "col_flips"))]
     gap = 0.42
     T = Table(pg, x, y, w, (len(rows) + len(flips) + 1) * ROW_H + gap)
     cx = [lab + i * cw for i in range(3)]
-    for c, run in zip(cx, ("old", "mid", "new")):
+    for c, run in zip(cx, order):
         T.version(c + cw / 2, 0, run)
     T.head(w, 0, "Links tested", ha="right")
     for i, (name, n, out) in enumerate(rows):
         T.label(lab - 0.08, i * ROW_H, name)
-        for c, run in zip(cx, ("old", "mid", "new")):
+        for c, run in zip(cx, order):
             T.false(c, i * ROW_H, cw, out[run])
         T.label(w, i * ROW_H, f"{n} regulators" if name.startswith("Sham") else nice(n), fontsize=FS_SMALL, color=MUTED)
     y2 = len(rows) * ROW_H + gap
     T.ax.text(0, y2 - 0.07, "Links whose call changes when DREAM5 network 1 is rerun", va="baseline", fontsize=FS_SMALL,
               fontweight="bold", color=MUTED)
-    for i, (name, *vals) in enumerate(flips):
+    for i, (name, vals) in enumerate(flips):
         T.label(lab - 0.08, y2 + i * ROW_H, name)
         for c, v in zip(cx, vals):
             T.false(c, y2 + i * ROW_H, cw, v)
     T.label(lab - 0.08, y2 + len(flips) * ROW_H, "Links called in the first run", color=MUTED)
-    for c, t in zip(cx, ("v2_1_3", "v2_2_0", "v2_4_0")):
-        T.label(c + cw / 2, y2 + len(flips) * ROW_H, nice(st[t]["calls"]), ha="center", fontsize=7.6, color=MUTED)
-    assert st["v2_4_0"]["calls"] > 0 and set(st["v2_4_0"]["seed_calls"]) == {st["v2_4_0"]["calls"]}
-    assert not any(r[2]["new"] for r in rows) and not any(f[-1] for f in flips)
-    fails = sum(r[2]["old"] > 0 for r in rows)
+    for c, r in zip(cx, order):
+        T.label(c + cw / 2, y2 + len(flips) * ROW_H, nice(st[RUNS[r]]["calls"]), ha="center", fontsize=7.6, color=MUTED)
+    new, guards = st[RUNS["new"]], R.run["new"]["null_guards"]
+    assert new["calls"] > 0 and set(new["seed_calls"]) == {new["calls"]}
+    assert not any(v for r in rows for v in r[2].values()) and not any(v for f in flips for v in f[1])
+    again = [guards[k] for k in guards if k.endswith("_papalexi")]
+    assert all(t.startswith("flips=0/") or t.startswith("calls=[0, 0, 0, 0, 0]") for t in again)
     pg.title(x, y - 0.66, "A", "No false calls in the core null tests, no unstable calls",
-             f"Links called where none exist (sham: regulators whose weights shift).",
-             f"Red: any. v2.1.3 failed {fails} of these {len(rows)} tests.")
+             "Links called where none exist (sham: regulators whose weights shift).",
+             f"{len(guards) - len(again)} tests, the worst in each row; {len(again)} reruns of Papalexi are unchanged too.")
     return y + T.h
 
 
+def power(v):
+    """A small number as 2.6 x 10^-14, a large one as 9.9."""
+    if v >= 0.1:
+        return f"{v:.1f}"
+    m, e = f"{v:.1e}".split("e")
+    return f"{m} \u00d7 10$^{{\\minus {-int(e)}}}$"
+
+
+def fig2_flip(pg, R, x, y, w, unit=0.23):
+    """B: the largest change in any link weight when the data are multiplied by -1."""
+    d = R.d["class4_sign_negation_symmetry"]
+    n = d["v2_5_0"]
+    rows = [("DREAM4 network 1", d["v2_4_0_dream4_max_abs_diff"], n["dream4_net1_max_abs_diff"]),
+            ("Centered random data", d["v2_4_0_gaussian_max_abs_diff"], n["centered_gaussian_max_abs_diff"]),
+            ("DREAM5 network 1, one gene", d["v2_4_0_dream5_flip_offcol_max_abs_diff"], n["dream5_net1_single_target_flip_offcol_max_abs_diff"])]
+    lab, num = 1.94, 1.28
+    pw = w - lab - num
+    ax = pg.axes(x + lab, y, pw, len(rows) * unit)
+    ax.set_xscale("log"); ax.set_xlim(6e-16, 60); ax.set_ylim(len(rows), 0); bare_y(ax)
+    tr = ax.get_yaxis_transform()
+    for i, (name, a, b) in enumerate(rows):
+        ax.plot([b, a], [i + 0.5] * 2, color=NEW, lw=2.4, alpha=0.32, solid_capstyle="butt", zorder=2)
+        m_mid(ax, a, i + 0.5); m_new(ax, b, i + 0.5)
+        ax.text(-0.09 / pw, i + 0.5, name, transform=tr, ha="right", va="center_baseline", fontsize=FS)
+        ax.text(1 + 0.36 / pw, i + 0.5, power(a), transform=tr, ha="right", va="center_baseline", fontsize=FS_SMALL, color=MID_TXT)
+        ax.text(1 + 0.47 / pw, i + 0.5, "\u2192", transform=tr, ha="center", va="center_baseline", fontsize=FS_SMALL, color=MUTED)
+        ax.text(1 + 0.58 / pw, i + 0.5, power(b), transform=tr, ha="left", va="center_baseline", fontsize=FS_SMALL, color=NEW, fontweight="bold")
+    ax.xaxis.set_major_locator(FixedLocator([1e-15, 1e-10, 1e-5, 1])); ax.xaxis.set_minor_locator(NullLocator())
+    ax.set_xticklabels(["10$^{\\minus 15}$", "10$^{\\minus 10}$", "10$^{\\minus 5}$", "1"])
+    ax.set_xlabel("Largest change in any link weight (log scale)", labelpad=1)
+    assert all(b < 1e-12 < 1 < a for _, a, b in rows[:2]) and rows[2][2] < 1e-3 * rows[2][1]
+    pg.title(x, y - 0.6, "B", "Flipping the sign of all the data no longer changes the network",
+             "Top two: every value times \u22121; what is left is rounding error. Bottom: one",
+             "target gene flipped, effect on the others: small, but not zero.")
+    return y + len(rows) * unit
+
+
 def fig2_signed(pg, R, x, y, w):
-    """B: perturbation data centred or scaled so that values can be negative, with no true effects."""
-    d = R.d["paired_signed_arm_depth_34cfg_l4"]
-    d = {"mid": d["v2_2_0"], "new": d["v2_4_0"]}
+    """C: perturbation data centered or scaled so that values can be negative, with no true effects."""
+    d = {r: R.d["paired_signed_arm_depth_34cfg_l4"][RUNS[r]]["nulls"] for r in ("mid", "new")}
     kinds = [("clr", "CLR"), ("row_centered_lp", "Zero-\nmean"), ("per_cell_zscore_lp", "Cell\nz-score"), (None, "Other")]
-    rows = [("0.5\u00d7, 400 genes", "nulls_400g_2k", "r0.5"), ("1\u00d7, 400 genes", "nulls_400g_2k", "r1.0"),
-            ("2\u00d7, 400 genes", "nulls_400g_2k", "r2.0"), ("0.5\u00d7, 1,000 genes", "nulls_1000g_2k", "r0.5"),
-            ("2\u00d7, 1,000 genes", "nulls_1000g_2k", "r2.0"), ("0.5\u00d7, 400 genes, low UMI", "nulls_400g_400umi", "r0.5")]
-    lab, gap = 1.72, 0.08
+    rows = [(umi, ratio) for umi, ratios in ((2000, ("0.5", "1.0", "2.0")), (400, ("0.5", "2.0"))) for ratio in ratios]
+    lab, gap = 1.46, 0.08
     cw = (w - lab - gap) / 8
     T = Table(pg, x, y, w, len(rows) * ROW_H)
-    total, count = {"mid": 0, "new": 0}, 0
     named = [k for k, _ in kinds if k]
+    total, count = {r: {2000: 0, 400: 0} for r in d}, {2000: 0, 400: 0}
     for v, run in enumerate(("mid", "new")):
         x0 = lab + v * (4 * cw + gap)
         T.version(x0 + 2 * cw, -0.27, run)
         for j, (key, name) in enumerate(kinds):
             T.head(x0 + (j + 0.5) * cw, 0, name, fontsize=7.4)
-            for i, (_, block, ratio) in enumerate(rows):
-                got = [n for k, n in d[run][block].items() if k.endswith("_" + ratio)
-                       and (k[:-len(ratio) - 1] == key if key else k[:-len(ratio) - 1] not in named)]
-                T.false(x0 + j * cw, i * ROW_H, cw, max(got) if got else None, size=7.2)
-                total[run] += sum(got); count += len(got) * (run == "new")
-    assert count == sum(len(d["new"][b]) for b in ("nulls_400g_2k", "nulls_1000g_2k", "nulls_400g_400umi"))
-    T.head(lab - 0.07, 0, "Depth of perturbed cells", ha="right")
-    for i, (name, *_) in enumerate(rows):
-        T.label(lab - 0.07, i * ROW_H, name)
-    worse = [(k, d["mid"][b][k], n) for b in ("nulls_400g_2k", "nulls_1000g_2k", "nulls_400g_400umi") for k, n in d["new"][b].items() if n > d["mid"][b][k]]
-    assert total["new"] < total["mid"] and [k for k, *_ in worse] == ["per_cell_zscore_lp_r1.0"]
-    low = d["new"]["nulls_400g_400umi"]["clr_r0.5"]
-    assert low + worse[0][2] == total["new"]
-    pg.title(x, y - 0.98, "B", f"Signed perturbation data: {nice(total['mid'])} false calls fall to {total['new']}",
-             f"{count} null tests on data with negative values. What remains: {low} calls at 400",
-             f"UMI per cell, and {worse[0][2]} on cell z-scores at equal depth, where v2.2.0 made none.")
+            for i, (umi, ratio) in enumerate(rows):
+                head = f"L{umi}_r{ratio}_"
+                got = [n for k, n in d[run].items() if k.startswith(head) and (k[len(head):] == key if key else k[len(head):] not in named)]
+                T.false(x0 + j * cw, i * ROW_H, cw, max(got), size=7.2)
+                total[run][umi] += sum(got); count[umi] += len(got) * (run == "new")
+    assert set(d["mid"]) == set(d["new"]) and sum(count.values()) == len(d["new"])
+    T.head(lab - 0.07, 0, "Relative depth of\nperturbed cells", ha="right")
+    for i, (umi, ratio) in enumerate(rows):
+        T.label(lab - 0.07, i * ROW_H, f"{float(ratio):g}\u00d7, {nice(umi)} UMI")
+    a, b = total["mid"], total["new"]
+    assert b[2000] == 0 < a[2000] and b[400] > a[400]
+    pg.title(x, y - 0.98, "C", "Signed perturbation data: clean at 2,000 UMI, worse at 400",
+             f"{sum(count.values())} null tests on data with negative values. At 2,000 UMI per cell ({count[2000]} tests),",
+             f"{a[2000]} false calls fall to {b[2000]}; at 400 UMI ({count[400]} tests), {a[400]} rise to {b[400]}.")
     return y + T.h
 
 
 def fig2_hidden(pg, R, x, y, w):
-    """C: links called because a hidden factor or shared programs move genes together."""
-    d = R.d["paired_hidden_factor_original_l4"]
-    d = {"mid": d["v2_2_0"], "new": d["v2_4_0"]}
+    """D: links called because a hidden factor or shared programs move genes together."""
+    d = {r: R.d["paired_hidden_factor_original_l4"][RUNS[r]] for r in ("mid", "new")}
     broad = {r: v["broad_confounder_raw_cp10k_log1p_total_fp"] + v["gauss_1factor_3k_40k_20runs_total_fp"]
              + sum(v["binary_2state_counts"]) + sum(v["polish_a_G34_k14"]) for r, v in d.items()}  # each drives 30% of genes or more
-    rank = {r: R.d["paired_shared_programs_original_l4"][t] for r, t in (("mid", "v2_2_0"), ("new", "v2_4_0"))}
+    rank = {r: R.d["paired_shared_programs_original_l4"][RUNS[r]] for r in d}
     genes = {"g480": 500, "g980": 1000}
     narrow = [(f"{k.split('_k')[1]} of {nice(genes[k.split('_')[0]])} genes", k) for k in d["new"]["narrow_factors"]]
     strips = [("Gaussian data, 180 genes", "Genes driven", [(k[1:], k) for k in d["new"]["small_module_k_gauss"]], "small_module_k_gauss", 0.36),
@@ -594,7 +634,7 @@ def fig2_hidden(pg, R, x, y, w):
     lab, gap = 1.94, 0.08
     block = (w - lab - gap) / 2
     T = Table(pg, x, y, w, base[-1] + ROW_H)
-    total = {"mid": 0, "new": 0}
+    total = {r: 0 for r in d}
     for v, run in enumerate(("mid", "new")):
         x0 = lab + v * (block + gap); cw = block / 3
         T.version(x0 + block / 2, -0.15, run)
@@ -617,90 +657,74 @@ def fig2_hidden(pg, R, x, y, w):
     for y0, (name, what, *_) in zip(base, strips):
         T.label(lab - 0.08, y0, name)
         T.head(lab - 0.08, y0 + 0.02, what, ha="right", fontsize=7.2)
-    assert total["new"] > 0 and abs(total["new"] / total["mid"] - 1) < 0.02 and not broad["new"], "title of panel C no longer holds"
-    pg.title(x, y - 0.8, "C", "Narrow hidden factors still cause false calls, as in v2.2.0",
-             f"One hidden factor drives a regulator and the genes listed. All tests here:",
-             f"{nice(total['mid'])} false calls in v2.2.0, {nice(total['new'])} in v2.4.0.")
+    extra = total["new"] - total["mid"]
+    small = [sum(d[r]["small_module_k_gauss"].values()) for r in ("mid", "new")]
+    assert 0 < extra < 0.02 * total["mid"] and not broad["new"] and small[1] - small[0] == extra
+    pg.title(x, y - 0.8, "D", "Narrow hidden factors still cause false calls, as in v2.4.0",
+             "One hidden factor drives a regulator and the genes listed. All tests here:",
+             f"{nice(total['mid'])} false calls in v2.4.0, {nice(total['new'])} in v2.5.0; the {extra} extra are on Gaussian data.")
     return y + T.h
 
 
 def fig2_planted(pg, R, x, y, w):
-    """D: share of planted links found; false calls are printed only where there are any."""
-    hid, pair, sign = (R.d[k] for k in ("paired_hidden_factor_original_l4", "paired_recall_batteries_l4",
-                                        "paired_signed_arm_depth_34cfg_l4"))
-    tag = {"mid": "v2_2_0", "new": "v2_4_0"}
-    dense = {r: hid[t]["dense_target_true_regulon"] for r, t in tag.items()}
-    nets = {r: pair[t]["disjoint_count_recall"] for r, t in tag.items()}
-    size = lambda k: [int(p.lstrip("TGk")) for p in k.split("_")[1:]]
-    assert all(size(k)[0] * size(k)[2] == r["n_true"] for k, r in nets["new"].items())
-    strips = [("One regulator", "Targets", [(k[1:], k, int(k[1:])) for k in dense["new"]], dense, 0.36)]
-    strips += [("Count networks", "Regulators\nTargets of each", [(f"{size(k)[0]}\n{size(k)[2]}", k, r["n_true"]) for k, r in nets["new"].items()],
-                nets, 0.48)]
-    umi = {r: pair[t]["umi_monotone_11pt"] for r, t in tag.items()}
-    sg = {r: pair[t]["overlapping_signed_200"] for r, t in tag.items()}
-    depths = [int(k) for k in umi["new"]]
-    rows = [(f"8 targets, {min(depths)} to {nice(max(depths))} UMI", 8, {r: [(v["tp"], v["fp"]) for v in u.values()] for r, u in umi.items()}),
-            ("Overlapping regulons, 3 runs", 200, {r: list(zip(v["gauss_3seeds"]["tp"], v["gauss_3seeds"]["fp"])) for r, v in sg.items()}),
-            ("\u2026 with 3 hidden factors", 200, {r: [(v["three_hidden_factors"]["tp"], v["three_hidden_factors"]["fp"])] for r, v in sg.items()}),
-            ("CLR perturbations, 0.5\u00d7 depth", sign["v2_4_0"]["planted_clr_r0.5"]["n_true"],
-             {r: [(sign[t]["planted_clr_r0.5"]["tp"], sign[t]["planted_clr_r0.5"]["fp"])] for r, t in tag.items()})]
+    """E: planted links found; false calls are printed only where there are any."""
+    hid = {r: R.d["paired_hidden_factor_original_l4"][RUNS[r]] for r in ("mid", "new")}
+    clr = {r: R.d["paired_signed_arm_depth_34cfg_l4"][RUNS[r]]["planted_clr_r0.5"] for r in hid}
+    sizes = [int(k[1:]) for k in hid["new"]["dense_target_true_regulon"]]
+    rows = [("8 targets holding 20% of counts", 8, {r: [(v["tp"], v["fp"]) for v in h["umi_closure_20pct"].values()] for r, h in hid.items()}),
+            ("CLR perturbations, 0.5\u00d7 depth", clr["new"]["total_true"], {r: [(c["tp"], c["fp"])] for r, c in clr.items()})]
+    assert clr["mid"]["total_true"] == clr["new"]["total_true"]
     lab, gap = 1.94, 0.08
     block = (w - lab - gap) / 2
-    base = np.cumsum([s_[-1] for s_ in strips]) - ROW_H
-    top = base[-1] + ROW_H + 0.07
+    top = 0.36 + 0.07
     T = Table(pg, x, y, w, top + len(rows) * ROW_H)
     state = lambda lo, hi, n: "good" if lo == n else "partly" if hi else "bad"
-    false = {"mid": 0, "new": 0}
+    false = {r: 0 for r in hid}
     for v, run in enumerate(("mid", "new")):
         x0 = lab + v * (block + gap)
         T.version(x0 + block / 2, 0.02, run)
-        for y0, (_, _, cells, data, _) in zip(base, strips):
-            cw = block / len(cells)
-            for j, (name, k, n) in enumerate(cells):
-                r = data[run][k]; false[run] += r["fp"]
-                T.head(x0 + (j + 0.5) * cw, y0 + 0.02, name, fontsize=7.2)
-                share = 100 * r["tp"] / n
-                T.cell(x0 + j * cw, y0, cw, f"{share:.0f}", state(r["tp"], r["tp"], n), size=7.2)
+        cw = block / len(sizes)
+        for j, n in enumerate(sizes):
+            r = hid[run]["dense_target_true_regulon"][f"k{n}"]; false[run] += r["fp"]
+            T.head(x0 + (j + 0.5) * cw, 0.36 - ROW_H + 0.02, str(n), fontsize=7.2)
+            T.cell(x0 + j * cw, 0.36 - ROW_H, cw, str(r["tp"]), state(r["tp"], r["tp"], n), size=7.2)
         for i, (_, n, got) in enumerate(rows):
             lo, hi = min(g[0] for g in got[run]), max(g[0] for g in got[run])
             bad = max(g[1] for g in got[run]); false[run] += sum(g[1] for g in got[run])
             text = (f"{lo}" if lo == hi else f"{lo}\u2013{hi}") + f" of {n}" + (f", {bad} false" if bad else "")
-            T.cell(x0, top + i * ROW_H, block, text, "bad" if bad else state(lo, hi, n), size=7.6)
-    for y0, (name, what, *_) in zip(base, strips):
-        T.label(lab - 0.08, y0, f"{name}, % found"); T.head(lab - 0.08, y0 + 0.02, what, ha="right", fontsize=7.2)
+            T.cell(x0, top + i * ROW_H, block, text, "bad" if bad else state(lo, hi, n))
+    T.label(lab - 0.08, 0.36 - ROW_H, "One regulator, targets found")
+    T.head(lab - 0.08, 0.36 - ROW_H + 0.02, "Targets planted", ha="right", fontsize=7.2)
     for i, (name, *_) in enumerate(rows):
         T.label(lab - 0.08, top + i * ROW_H, name)
-    assert false["new"] == 0 < false["mid"]
-    assert all(abs(nets["mid"][k]["tp"] - r["tp"]) <= 0.01 * r["n_true"] for k, r in nets["new"].items())
-    small = [100 * r["tp"] / r["n_true"] for r in nets["new"].values()]
-    pg.title(x, y - 0.82, "D", "Planted links: v2.4.0 makes no false calls but misses many",
-             f"Count networks: {min(small):.0f} to {max(small):.0f}% of true links found, as in v2.2.0. Pink: some missed;",
-             "red: none found, or false calls. The networks are new simulations, so shares",
-             "differ from those in the v2.2.0 release notes.")
+    found = {n: hid["new"]["dense_target_true_regulon"][f"k{n}"]["tp"] for n in sizes}
+    miss = min(n for n in sizes if found[n] < 0.1 * n)
+    assert false["new"] == false["mid"] == 0 and all(found[n] == n for n in sizes if n < miss) and all(found[n] < 0.1 * n for n in sizes if n >= miss)
+    pg.title(x, y - 0.66, "E", f"Planted links: regulons of {miss} or more are still missed",
+             f"No false calls in either version. Top: one regulator with {min(sizes)} to {max(sizes)} targets.",
+             f"Pink: some links missed; red: none found. CLR rises from {clr['mid']['tp']} to {clr['new']['tp']} of {clr['new']['total_true']}.")
     return y + T.h
 
 
 def fig2_scaling(pg, R, x, y, w):
-    """E: run time and memory from ten thousand to a million cells, then two whole-transcriptome panels."""
+    """F: run time and memory from ten thousand to a million cells, then two whole-transcriptome panels."""
     d = R.d["scaling_ladder_1m_l4"]
-    rows = {"old": d["v2_1_3"], "mid": d["v2_2_0_paired"], "new": d["v2_4_0_paired"]}
-    same = ("N", "G", "T", "nnz", "density")
-    assert all([r[k] for r in rows["mid"]] == [r[k] for r in rows["new"]] for k in same)
-    assert all([r[k] for r in rows["old"]] == [r[k] for r in rows["new"]] for k in same[:3])
-    cells = [r["N"] for r in rows["new"]]
+    rows = {r: d[f"{tag}_paired"] for r, tag in RUNS.items()}
+    for a, b, c in zip(*rows.values()):  # the same matrices in all three versions
+        assert a["N"] == b["N"] == c["N"] and a["nnz"] == b["nnz"] == c["nnz"]
+    cells, genes, regs = [r["N"] for r in rows["new"]], rows["old"][-1]["G"], rows["old"][-1]["T"]
     gap, h = 0.43, 1.05
     pw = (w - 0.3 - 2 * gap) / 3
-    fields = [("wall_sec", "Run time (s)", (4, 480), [5, 20, 100, 400], "{:.0f}"),
-              ("peak_vram_gib", "GPU memory (GiB)", (0, 3.9), [0, 1, 2, 3], "{:.1f}"),
-              ("host_vmhwm_gib", "RAM (GiB)", (0, 18), [0, 5, 10, 15], "{:.1f}")]
-    for j, (f, title, lim, ticks, fmt) in enumerate(fields):
+    fields = [("wall_sec", "Run time (s, log)", (4, 480), [5, 20, 100, 400]), ("peak_vram_gib", "GPU memory (GiB)", (0, 3.9), [0, 1, 2, 3]),
+              ("host_vmhwm_gib", "RAM (GiB)", (0, 18), [0, 5, 10, 15])]
+    for j, (f, title, lim, ticks) in enumerate(fields):
         ax = pg.axes(x + 0.3 + j * (pw + gap), y, pw, h)
         ax.set_xscale("log"); ax.set_xlim(6.5e3, 1.6e6); ax.set_ylim(*lim)
         if j == 0:
             ax.set_yscale("log"); log_ticks(ax.yaxis, ticks)
         else:
             ax.set_yticks(ticks)
-        for run, col, lw in (("old", OLD, 1.2), ("mid", MID, 1.4), ("new", NEW, 1.8)):
+        for run, col, lw in (("old", OLD, 1.1), ("mid", MID, 1.4), ("new", NEW, 1.8)):
             v = [r[f] for r in rows[run]]
             ax.plot(cells, v, color=col, lw=lw, zorder=2)
             MARK[run](ax, cells, v)
@@ -709,52 +733,52 @@ def fig2_scaling(pg, R, x, y, w):
         ax.set_title(title, fontsize=FS_SMALL, loc="left", pad=5, x=-0.1)
         ax.set_xlabel("Cells", labelpad=1, fontsize=FS_SMALL)
     # values at the largest size, then the whole-transcriptome panels
-    big = d["wide_paired_same_matrix"]
-    order = [(f"{cells[-1] / 1e6:.0f}M \u00d7 {nice(rows['new'][-1]['G'])}", rows["new"][-1]["T"], rows["mid"][-1], rows["new"][-1])]
-    order += [(f"{r['N'] / 1e3:.0f}k \u00d7 {nice(r['G'])}", r["T"], r["v2_2_0"], r["v2_4_0"]) for r in big.values()]
+    order = [(f"{cells[-1] / 1e6:.0f}M \u00d7 {nice(genes)}", regs, rows["mid"][-1], rows["new"][-1])]
+    order += [(f"{r['shape'][0] / 1e3:.0f}k \u00d7 {nice(r['shape'][1])}", r["tfs"], r["v2_4_0"], r["v2_5_0"])
+              for r in d["wide_paired_same_matrix_v240_vs_v250"].values()]
     yt = y + h + 0.92
     T = Table(pg, x, yt, w, len(order) * ROW_H)
-    cols = [("Time (s)", "wall_sec", 1.88, "{:.0f}"), ("GPU (GiB)", "peak_vram_gib", 2.66, "{:.1f}"),
-            ("RAM (GiB)", "host_vmhwm_gib", 3.43, "{:.1f}")]
+    cols = [("Time (s)", "wall_sec", 1.80, 0), ("GPU (GiB)", "peak_vram_gib", 2.56, 2), ("RAM (GiB)", "host_vmhwm_gib", 3.38, 2)]
     T.head(0, 0, "Cells \u00d7 genes", ha="left"); T.head(1.4, 0, "Regulators", ha="right")
     for name, _, cx, _ in cols:
         T.head(cx, 0, name)
-    for i, (name, regs, o, n) in enumerate(order):
+    for i, (name, n_reg, o, n) in enumerate(order):
         assert o["null_calls"] == n["null_calls"] == 0
-        T.label(0, i * ROW_H, name, ha="left"); T.label(1.4, i * ROW_H, nice(regs), color=INK)
-        for _, f, cx, fmt in cols:
-            a, b = fmt.format(o[f]), fmt.format(n[f])
+        T.label(0, i * ROW_H, name, ha="left"); T.label(1.4, i * ROW_H, nice(n_reg))
+        for _, f, cx, digits in cols:
+            a, b = f"{o[f]:.{digits}f}", f"{n[f]:.{digits}f}"
             T.label(cx, i * ROW_H, "\u2192", ha="center", color=MUTED, fontsize=FS_SMALL)
-            T.label(cx - 0.09, i * ROW_H, a, color=MID_TXT, fontsize=FS_SMALL)
-            T.label(cx + 0.09, i * ROW_H, b, ha="left", fontsize=FS_SMALL, fontweight="bold", color=INK if a == b else BAD if n[f] > o[f] else NEW)
-    fast = [o["wall_sec"] / n["wall_sec"] for o, n in zip(rows["mid"], rows["new"])]
-    wide = [o["wall_sec"] / n["wall_sec"] for _, _, o, n in order[1:]]
-    false = [r["null_calls"] for r in rows["old"]]
-    assert min(fast) > 1.2 and 1 < min(wide) and max(wide) < 1.1 and rows["new"][-1]["host_vmhwm_gib"] > 1.5 * rows["mid"][-1]["host_vmhwm_gib"]
-    assert rows["old"][-1]["wall_sec"] < rows["new"][-1]["wall_sec"] and not any(r["null_calls"] for r in rows["new"] + rows["mid"])
-    lean = [o["peak_vram_gib"] / n["peak_vram_gib"] for o, n in zip(rows["mid"], rows["new"])]
-    assert min(lean[:-1]) > 3 and lean[-1] < 1
-    pg.title(x, y - 0.95, "E", f"{min(fast):.1f} to {max(fast):.1f} times faster; more memory at 1M cells",
-             f"Null data, {nice(rows['new'][0]['G'])} genes, {R.gpu} GPU. GPU memory is {min(lean[:-1]):.0f} to {max(lean):.0f} times",
-             f"lower up to {cells[-2] / 1e3:.0f}k cells. v2.1.3 is faster at 1M ({rows['old'][-1]['wall_sec']:.0f} s), but",
-             f"called {min(false)} to {nice(max(false))} false links; the others none. Single runs.")
-    pg.text(x, yt - 0.27, f"With more genes, only {100 * (min(wide) - 1):.0f} to {100 * (max(wide) - 1):.0f}% faster. Red: v2.4.0 worse.", fontsize=FS_SMALL, color=MUTED)
+            T.label(cx - 0.08, i * ROW_H, a, color=MID_TXT, fontsize=FS_SMALL)
+            T.label(cx + 0.08, i * ROW_H, b, ha="left", fontsize=FS_SMALL, fontweight="bold", color=INK if a == b else BAD if n[f] > o[f] else NEW)
+    ratio = lambda f, a, b: [p[f] / q[f] for p, q in zip(rows[a], rows[b])]
+    slower, older = ratio("wall_sec", "new", "mid"), ratio("wall_sec", "old", "new")
+    last = {f: 1 - ratio(f, "new", "mid")[-1] for f, *_ in fields}
+    wide = [1 - n["wall_sec"] / o["wall_sec"] for *_, o, n in order[1:]]
+    assert not any(r["null_calls"] for run in rows.values() for r in run)
+    assert 0.44 < last["peak_vram_gib"] < 0.5 and 0.44 < last["host_vmhwm_gib"] < 0.5 and last["wall_sec"] < 0
+    assert min(slower) > 1 and min(older) > 1 and min(wide) > 0 and max(ratio("host_vmhwm_gib", "new", "old")) < 1
+    assert all(o["peak_vram_gib"] == n["peak_vram_gib"] for *_, o, n in order[1:])
+    pg.title(x, y - 0.95, "F", f"At 1M cells, memory nearly halves; time rises {-100 * last['wall_sec']:.0f}%",
+             f"Null data, {nice(genes)} genes, {R.gpu} GPU, single runs, no false calls.",
+             f"Runs take {100 * (min(slower) - 1):.0f} to {100 * (max(slower) - 1):.0f}% longer than in v2.4.0. v2.2.0 took {min(older):.1f} to",
+             f"{max(older):.1f} times as long as v2.5.0, with more RAM at every size.")
+    pg.text(x, yt - 0.27, f"With more genes, {100 * min(wide):.0f} to {100 * max(wide):.0f}% less time and the same GPU memory.", fontsize=FS_SMALL, color=MUTED)
     return yt + T.h
 
 
-def fig2_runtimes(pg, R, x, y, w, unit=0.16):
-    """F: run time on each benchmark, slowest first."""
+def fig2_runtimes(pg, R, x, y, w, unit=0.17):
+    """G: run time on each benchmark, slowest first."""
     order = sorted(R.ids, key=lambda k: -R.v("mid", k, "wall_sec"))
     lab, num = 1.38, 1.0
     pw = w - lab - num
     ax = pg.axes(x + lab, y, pw, len(order) * unit)
     ax.set_xscale("log"); ax.set_xlim(0.28, 170); ax.set_ylim(len(order), 0); bare_y(ax)
-    tr, faster = ax.get_yaxis_transform(), 0
+    tr = ax.get_yaxis_transform()
     for i, k in enumerate(order):
         val = {r: R.v(r, k, "wall_sec") for r in RUNS}
-        up = val["new"] < val["mid"]; faster += up
+        up = val["new"] < val["mid"]
         ax.plot([val["mid"], val["new"]], [i + 0.5] * 2, color=NEW if up else BAD, lw=2.4, alpha=0.32, solid_capstyle="butt", zorder=2)
-        m_old(ax, val["old"], i + 0.5, s=20); m_mid(ax, val["mid"], i + 0.5, s=44); m_new(ax, val["new"], i + 0.5, s=22)
+        m_old(ax, val["old"], i + 0.5, s=66); m_mid(ax, val["mid"], i + 0.5, s=40); m_new(ax, val["new"], i + 0.5, s=18)
         ax.text(-0.09 / pw, i + 0.5, R.short(k), transform=tr, ha="right", va="center_baseline", fontsize=FS_SMALL)
         digits = lambda v: 0 if v >= 10 else 1 if v >= 1 else 2
         for off, v, col, wt in ((0.46, val["mid"], MID_TXT, "normal"), (num - 0.02, val["new"], NEW if up else BAD, "bold")):
@@ -762,19 +786,18 @@ def fig2_runtimes(pg, R, x, y, w, unit=0.16):
                     color=col, fontweight=wt)
         ax.text(1 + 0.58 / pw, i + 0.5, "\u2192", transform=tr, ha="center", va="center_baseline", fontsize=FS_SMALL, color=MUTED)
     log_ticks(ax.xaxis, [0.5, 2, 10, 50]); ax.set_xlabel("Run time (s, log scale)", labelpad=2)
-    total = {r: sum(R.v(r, k, "wall_sec") for k in R.ids) for r in RUNS}
-    gib = {r: R.run[r]["peak_vram_gib"] for r in RUNS}
     slow = [R.short(k).split(",")[0] for k in order if R.v("new", k, "wall_sec") > R.v("mid", k, "wall_sec")]
-    assert abs(total["new"] - R.run["new"]["fit_wall_total_s"]) < 0.2 and len(slow) == len(order) - faster
-    assert total["mid"] / total["new"] > 1.9 and gib["mid"] / gib["new"] > 2
-    pg.title(x, y - 0.58, "F", "Benchmarks: half the time and GPU memory",
-             f"{total['mid']:.0f} \u2192 {total['new']:.0f} s in all; {' and '.join(slow)} slightly slower.",
-             f"Peak GPU memory {gib['mid']:.1f} \u2192 {gib['new']:.1f} GiB; v2.1.3: {total['old']:.0f} s, {gib['old']:.1f} GiB.")
+    t, g = R.wall, R.gib
+    assert len(slow) == 2 and g["new"] < g["mid"] < g["old"]
+    pg.title(x, y - 0.74, "G", f"Benchmarks: {t['mid'] / t['new']:.1f} times faster, less GPU memory",
+             f"{t['mid']:.0f} \u2192 {t['new']:.0f} s in all; {' and '.join(slow)} are slower.",
+             f"Peak GPU memory {g['mid']:.2f} \u2192 {g['new']:.2f} GiB. v2.2.0 took {t['old']:.0f} s",
+             f"and {g['old']:.2f} GiB: {t['old'] / t['new']:.1f} times the time, {g['old'] / g['new']:.1f} times the memory.")
     return y + len(order) * unit
 
 
-def fig2_real_calls(pg, R, x, y, w, unit=0.2):
-    """G: links called on the benchmarks, and the share the reference network does not hold."""
+def fig2_real_calls(pg, R, x, y, w, unit=0.22):
+    """H: links called on the benchmarks, and the share the reference network does not hold."""
     keys = [k for k in R.ids if R.v("new", k, "fdr_calls")]
     assert set(keys) == {k for k in R.ids if R.v("mid", k, "fdr_calls")}
     keys.sort(key=lambda k: R.v("new", k, "fdr_fdp"))
@@ -797,78 +820,87 @@ def fig2_real_calls(pg, R, x, y, w, unit=0.2):
     ax.set_xticks([0, 0.5, 1]); ax.set_xticklabels(["0", "50%", "100%"])
     ax.set_xlabel("Called links not in the reference (95% CI)", labelpad=2, x=0.4)
     most = sum(R.v("new", k, "fdr_fdp") > 0.5 for k in keys)
-    assert all(R.v("new", k, "fdr_fdp") <= R.v("mid", k, "fdr_fdp") for k in keys)
-    pg.title(x, y - 0.78, "G", "Called links: most are not in the reference",
+    worse = [R.short(k).split(", ")[0].replace("NeurIPS", "bone marrow") for k in keys if R.v("new", k, "fdr_fdp") > R.v("mid", k, "fdr_fdp")]
+    assert len(worse) == 2 and all(R.v("new", k, "fdr_fdp") >= R.v("mid", k, "fdr_fdp") for k in keys)
+    pg.title(x, y - 0.78, "H", "Called links: most are not in the reference",
              f"True on {most} of the {len(keys)} benchmarks with calls; the other {len(R.ids) - len(keys)}",
-             f"have none. References are incomplete. v2.1.3 called",
-             f"up to {nice(max(int(R.v('old', k, 'fdr_calls')) for k in R.ids))} links on one benchmark.")
+             "have none. References are incomplete. The share rises",
+             f"slightly from v2.4.0 on {' and '.join(worse)}.")
     return y + len(keys) * unit
 
 
 def fig2_norman(pg, R, x, y, w):
-    """H: perturbation prediction on Norman 2019, same matrix for both versions."""
+    """I: perturbation prediction on Norman 2019, same matrix for both versions."""
     d = R.d["norman2019_paired_2085g_l4"]
+    old, new, add = d["v2_4_0"], d["v2_5_0"], d["matched_additive_double_r"]
     rows = [("Controls only", "ctrl_only_log1p"), ("With single perturbations", "ctrl_singles_log1p_fdr0"),
-            ("\u2026 raw counts", "ctrl_singles_raw_fdr0"), ("\u2026 with error control", "ctrl_singles_log1p_fdr1")]
-    assert {k for _, k in rows} == set(d["v2_4_0"]) == set(d["v2_2_0"])
-    T = Table(pg, x, y, w, len(rows) * ROW_H)
+            ("\u2026 with error control", "ctrl_singles_log1p_fdr1"), ("\u2026 on raw counts", "ctrl_singles_raw_fdr0")]
+    assert {k for k, v in new.items() if isinstance(v, dict)} == {k for _, k in rows}
+    T = Table(pg, x, y, w, (len(rows) + 1) * ROW_H)
     cs, cd, ct = 2.05, 2.66, 3.36
     T.head(cs, 0, "Single"); T.head(cd, 0, "Double"); T.head((cs + cd) / 2, -0.15, "Correlation, both versions"); T.head(ct, 0, "Time (s)")
-    fast = []
     for i, (name, k) in enumerate(rows):
-        o, n = d["v2_2_0"][k], d["v2_4_0"][k]
+        o, n = old[k], new[k]
         assert o["single_r"] == n["single_r"] and o["double_r"] == n["double_r"] and o.get("calls") == n.get("calls")
         T.label(1.72, i * ROW_H, name)
-        T.label(cs, i * ROW_H, f"{n['single_r']:.2f}", ha="center"); T.label(cd, i * ROW_H, f"{n['double_r']:.2f}", ha="center")
-        r = o["wall_sec"] / n["wall_sec"]; fast.append(r)
+        T.label(cs, i * ROW_H, f"{n['single_r']:.3f}", ha="center"); T.label(cd, i * ROW_H, f"{n['double_r']:.3f}", ha="center")
         a, b = (f"{v['wall_sec']:.{0 if v['wall_sec'] >= 100 else 1}f}" for v in (o, n))
         T.label(ct, i * ROW_H, "\u2192", ha="center", color=MUTED, fontsize=FS_SMALL)
         T.label(ct - 0.1, i * ROW_H, a, color=MID_TXT, fontsize=FS_SMALL)
-        T.label(ct + 0.1, i * ROW_H, b, ha="left", color=NEW if r > 1.02 else INK, fontweight="bold", fontsize=FS_SMALL)
-    quick = [r for r in fast if r > 1.02]
-    assert len(quick) == 3 and fast[-1] < 1.02
-    pg.title(x, y - 0.75, "H", "Norman 2019: same predictions, mostly faster",
-             f"{min(quick):.1f} to {max(quick):.1f} times faster, except with error control on.",
-             f"{d['n_singles']} single and {d['n_doubles']} held-out double perturbations.")
+        T.label(ct + 0.1, i * ROW_H, b, ha="left", color=NEW if n["wall_sec"] < o["wall_sec"] else BAD, fontweight="bold", fontsize=FS_SMALL)
+    T.label(1.72, len(rows) * ROW_H, "Sum of the two singles", color=INC_TXT)
+    T.cell(cs - 0.2, len(rows) * ROW_H, 0.4, "", "none")
+    T.label(cd, len(rows) * ROW_H, f"{add:.3f}", ha="center", color=INC_TXT, fontweight="bold")
+    best = max(new[k]["double_r"] for _, k in rows)
+    assert add > best and new["ctrl_singles_log1p_fdr1"]["wall_sec"] < old["ctrl_singles_log1p_fdr1"]["wall_sec"]
+    pg.title(x, y - 0.9, "I", "Norman 2019: still below simple addition",
+             f"{d['n_doubles']} held-out double perturbations. Adding the two measured",
+             f"single effects scores {add:.3f}; nomos at best {best:.3f}, as in v2.4.0.",
+             "The raw-count fit is scored against effects on the log scale.")
     return y + T.h
 
 
 def fig2_constants(pg, R, x, y, w):
-    """I: how far early precision moves when each new constant is halved or doubled."""
-    d = R.d["c3_constant_audit_v2_4_0"]
-    new, left, gone = d["new_v2_4_0_constants_all13"].values(), len(d["open_cliffs"]), len(d["retired"])
-    lab = 1.6
+    """J: how far accuracy moves when each new constant is halved or doubled."""
+    d = R.d["c3_constant_sensitivity_all13"]
+    new, left, gone = d["constants"].values(), d["open_cliffs"], len(d["retired_cliffs"])
+    assert left == len(d["open_cliff_names"]) == 1
+    lab = 1.94
     pw = w - lab - 0.1
-    ax = pg.axes(x + lab, y, pw, 0.44); ax.set_xlim(0, 6); ax.set_ylim(2, 0); bare_y(ax)
-    top = []
-    for i, (name, f) in enumerate((("Mean of 13 benchmarks", "mean_epr_shift_pct"), ("Worst benchmark", "max_ds_epr_shift_pct"))):
-        v = [c[f] for c in new]; top.append(max(v))
+    fields = [("Early precision, mean of 13", "mean_epr_pct"), ("\u2026 worst benchmark", "max_ds_epr_pct"), ("AUPRC, bone marrow", "bmmc_apr_pct")]
+    ax = pg.axes(x + lab, y, pw, 0.2 * len(fields)); ax.set_xlim(0, 8); ax.set_ylim(len(fields), 0); bare_y(ax)
+    top = {}
+    for i, (name, f) in enumerate(fields):
+        v = [max(abs(c[side][f]) for side in ("half", "double")) for c in new]; top[f] = max(v)
         ax.scatter(v, [i + 0.5] * len(v), s=26, color=NEW, alpha=0.55, linewidth=0, clip_on=False, zorder=3)
         ax.text(-0.12 / pw, i + 0.5, name, transform=ax.get_yaxis_transform(), ha="right", va="center", fontsize=FS)
-    ax.set_xticks([0, 2, 4, 6]); ax.set_xlabel("Largest change in early precision (%)", labelpad=2)
-    assert left == 1 and gone == 1
-    pg.title(x, y - 0.42, "I", f"{left} sensitive constant remains, down from {left + gone}",
-             f"Each of the {len(new)} new constants (dots), halved or doubled:")
-    return y + 0.44
+    ax.set_xticks([0, 2, 4, 6, 8]); ax.set_xlabel("Largest change (%)", labelpad=2)
+    assert max(top.values()) < 8 and top["mean_epr_pct"] < 1.35
+    pg.title(x, y - 0.57, "J", "New constants: mean accuracy moves under 1.4%",
+             f"Each of the {len(new)} new constants (dots), halved or doubled. Of the",
+             f"older ones, {gone} are now derived and {left} is still sensitive.")
+    return y + 0.2 * len(fields)
 
 
 def make_fig2(R):
-    pg = Page(9.0, 13.86)
+    pg = Page(9.0, 14.9)
     x, wl = 0.14, 4.62
     xr = x + wl + 0.26
     wr = pg.w - xr - 0.14
-    pg.text(x, 0.3, "Calibration, stability and scaling of nomos v2.4.0", fontsize=13, fontweight="bold")
-    pg.key(x + 0.01, 0.56, [(m_new, "nomos v2.4.0", NEW), (m_mid, "nomos v2.2.0", MID_TXT), (m_old, "nomos v2.1.3", OLD_TXT)])
+    pg.text(x, 0.3, "Calibration, stability and scaling of nomos v2.5.0", fontsize=13, fontweight="bold")
+    pg.key(x + 0.01, 0.56, [(m_new, "nomos v2.5.0", NEW), (m_mid, "nomos v2.4.0", MID_TXT), (m_old, "nomos v2.2.0 (A, F, G, H)", OLD_TXT)])
+    pg.text(xr, 0.56, "Red numbers in F to I: v2.5.0 worse than v2.4.0.", fontsize=FS, color=BAD)
     a = fig2_core(pg, R, x, 1.68, wl)
-    b = fig2_signed(pg, R, x, a + 1.36, wl)
-    c = fig2_hidden(pg, R, x, b + 1.24, wl)
-    d = fig2_planted(pg, R, x, c + 1.2, wl)
-    e = fig2_scaling(pg, R, xr, 1.97, wr)
-    f = fig2_runtimes(pg, R, xr, e + 0.98, wr)
-    g = fig2_real_calls(pg, R, xr, f + 1.42, wr)
-    h = fig2_norman(pg, R, xr, g + 1.4, wr)
-    i = fig2_constants(pg, R, xr, h + 0.8, wr)
-    assert max(d, i + 0.4) < pg.h - 0.05, (d, i, pg.h)
+    b = fig2_flip(pg, R, x, a + 0.98, wl)
+    c = fig2_signed(pg, R, x, b + 1.66, wl)
+    d = fig2_hidden(pg, R, x, c + 1.2, wl)
+    e = fig2_planted(pg, R, x, d + 1.06, wl)
+    f = fig2_scaling(pg, R, xr, 1.97, wr)
+    g = fig2_runtimes(pg, R, xr, f + 1.14, wr)
+    h = fig2_real_calls(pg, R, xr, g + 1.42, wr)
+    i = fig2_norman(pg, R, xr, h + 1.54, wr)
+    j = fig2_constants(pg, R, xr, i + 0.95, wr)
+    assert max(e, j + 0.4) < pg.h - 0.05, (e, j, pg.h)
     return pg.fig
 
 
@@ -880,8 +912,8 @@ FIGS = {"fig1_nomos_benchmark_plate": make_fig1, "fig2_nomos_scaling_calibration
 def main():
     here = Path(__file__).resolve().parent
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--provenance", type=Path, default=here / "figures_v240_provenance.json",
-                    help="benchmark results JSON (default: figures_v240_provenance.json beside this script)")
+    ap.add_argument("--provenance", type=Path, default=here / "figures_v250_provenance.json",
+                    help="benchmark results JSON (default: figures_v250_provenance.json beside this script)")
     ap.add_argument("--out-dir", type=Path, default=here, help="where to write the plates (default: beside this script)")
     a = ap.parse_args()
     set_style()

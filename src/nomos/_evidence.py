@@ -154,7 +154,7 @@ def _unified_whitened_pearl_channel(
         c_tg = obj_cpu[tf_c, :].to(device=device, dtype=torch.float64)
         d_all = torch.diagonal(obj_cpu).to(device=device, dtype=torch.float64).clamp_min(1e-8)
         z_dev = None
-    elif obj_cpu.device.type == "cpu" and obj_cpu.numel() > 60_000_000:
+    elif obj_cpu.device.type == "cpu" and obj_cpu.numel() > 15_000_000:
         z_dev = None
         tf_c = tf_t.cpu()
         ztf_f = obj_cpu[:, tf_c].to(device=device, dtype=torch.float32)
@@ -580,8 +580,16 @@ def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndar
         snr_fl = max(float(np.var(det_fl)) / max(var_bin_fl, 1e-12) - 1.0, 0.0)
         a_fl = s_fl - float(s_fl.mean())
 
+    # Row-minimum ties (symmetric partner of column-minimum floor ties: drives Channel D and downweights tied zero-floors in Channel B)
+    r_min = all_l.min(axis=1, keepdims=True)
+    r_span = np.maximum(all_l.max(axis=1, keepdims=True) - r_min, 1e-12)
+    at_rmin = all_l <= (r_min + 1e-3 * r_span)
+    f_rmin = at_rmin.mean(axis=1)
+    p_rm = at_rmin.mean(axis=0)
+    w_rfloor_j = (p_rm * p_rm) / (p_rm * p_rm + 0.01 * 0.01)
+
     # Channel B: inverse-variance weighted column-centered log(-X) on non-floor negatives
-    w_nonfl = 1.0 - w_floor_j
+    w_nonfl = (1.0 - w_floor_j) * (1.0 - w_rfloor_j)
     neg_m = all_l < 0.0
     n_neg_j = neg_m.sum(axis=0)
     ok_j = (n_neg_j >= 2) & (w_nonfl > 1e-4)
@@ -620,13 +628,8 @@ def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndar
             sd_m = max(math.sqrt(var_rm), 1e-12)
             a_med = (r_med - float(r_med.mean())) * (0.35 / sd_m)
 
-    # Channel D: row-minimum tie-fraction cloglog (survives CLR, row-centered log1p, per-cell z-score)
-    r_min = all_l.min(axis=1, keepdims=True)
-    r_span = np.maximum(all_l.max(axis=1, keepdims=True) - r_min, 1e-12)
-    at_rmin = all_l <= (r_min + 1e-3 * r_span)
-    f_rmin = at_rmin.mean(axis=1)
-    f_rm_bar = float(f_rmin.mean())
-    var_bin_rm = f_rm_bar * (1.0 - f_rm_bar) / max(float(all_l.shape[1]), 1.0)
+    # Channel D: row-minimum tie-fraction cloglog with exact per-gene Poisson-binomial null variance
+    var_bin_rm = float(np.sum(p_rm * (1.0 - p_rm))) / max(float(all_l.shape[1] ** 2), 1.0)
     snr_rm = max(float(np.var(f_rmin)) / max(var_bin_rm, 1e-12) - 1.0, 0.0)
     a_rm = np.zeros(ntot, dtype=np.float64)
     if snr_rm > 1e-6:
@@ -1025,7 +1028,7 @@ def randomized_response(
 
     prof_all_gpu = (
         torch.as_tensor(np.ascontiguousarray(prof_np), dtype=(torch.float32 if (n_rows_all * g) > 40_000_000 else torch.float64), device="cuda")
-        if (has_cuda and (not is_sp) and (n_rows_all * g) <= 400_000_000 and is_nonneg)
+        if (has_cuda and (not is_sp) and (n_rows_all * g) <= 25_000_000 and is_nonneg)
         else None
     )
 

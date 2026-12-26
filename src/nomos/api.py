@@ -517,12 +517,12 @@ class Nomos:
             )
             mask_act = mask_arr[np.ix_(tf_act_rows, active_idx)] if mask_arr is not None else None
             tf_act_t = torch.as_tensor(tf_act_cols, dtype=torch.long, device=dev)
-            raw_lg_corr = getattr(x_act_view, "_raw_lg_corr", None)
             w_act, beta_act, diag_resp = infer_unified_grn(
                 z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, n_obs, tf_act_t,
-                prior_mask=mask_act, raw_lg_corr=raw_lg_corr,
+                prior_mask=mask_act,
+                batch_sub=getattr(x_act_view, "_batch_sub", None),
             )
-            del z_sq, z_lg, raw_lg_corr
+            del z_sq, z_lg
 
             if g_act == G and len(tf_act_rows) == T:
                 del weights, beta_std
@@ -539,12 +539,20 @@ class Nomos:
 
             if x_act_view._csr_indptr is not None:
                 c_idx = x_act_view._csr_indices
-                c_dat = np.asarray(x_act_view._csr_data, dtype=np.float64)
+                c_raw = x_act_view._csr_data
+                nnz_c = int(c_raw.size)
+                sd_s1_np = np.zeros(g_act, dtype=np.float64)
+                sd_s2_np = np.zeros(g_act, dtype=np.float64)
+                for p0 in range(0, nnz_c, 16_000_000):
+                    p1 = min(nnz_c, p0 + 16_000_000)
+                    cd = np.asarray(c_raw[p0:p1], dtype=np.float64)
+                    ci = c_idx[p0:p1]
+                    sd_s1_np += np.bincount(ci, weights=cd, minlength=g_act)
+                    sd_s2_np += np.bincount(ci, weights=cd * cd, minlength=g_act)
                 n_inv = 1.0 / float(max(n_obs, 1))
-                sd_mu_np = np.bincount(c_idx, weights=c_dat, minlength=g_act) * n_inv
-                sd_s2_np = np.bincount(c_idx, weights=c_dat * c_dat, minlength=g_act) * n_inv
-                col_sd_full[active_idx] = np.sqrt(np.maximum(sd_s2_np - sd_mu_np * sd_mu_np, 0.0))
-                del c_dat, sd_mu_np, sd_s2_np
+                sd_mu_np = sd_s1_np * n_inv
+                col_sd_full[active_idx] = np.sqrt(np.maximum(sd_s2_np * n_inv - sd_mu_np * sd_mu_np, 0.0))
+                del sd_s1_np, sd_s2_np, sd_mu_np
             else:
                 rb_sd = max(256, min(int(self.chunk_size), max(512, (8 * 1024 * 1024) // max(g_act, 1))))
                 sd_s1 = torch.zeros(g_act, dtype=torch.float64, device=dev)
@@ -770,7 +778,7 @@ class Nomos:
                             mg_act = mask_arr[np.ix_(tfr_g, act_g)] if mask_arr is not None else None
                             wg_act, _, _ = infer_unified_grn(
                                 zg_sq, zg_lg, pg_sub, eg, scg, dg, ng, torch.as_tensor(tfc_g, dtype=torch.long, device=dev),
-                                prior_mask=mg_act, raw_lg_corr=getattr(vg, "_raw_lg_corr", None),
+                                prior_mask=mg_act, batch_sub=getattr(vg, "_batch_sub", None),
                             )
                             wg_full[np.ix_(tfr_g, act_g)] = wg_act
                             cent_full[act_g] = pg_sub.mean(dim=0).cpu().numpy()

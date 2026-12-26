@@ -5,4 +5,4 @@ from .api import GRNResult, Nomos, fit
 fit_grn = fit
 
 __all__ = ["Nomos", "GRNResult", "fit", "fit_grn"]
-__version__ = "2.4.0"
+__version__ = "2.5.0"

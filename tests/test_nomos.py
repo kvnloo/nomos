@@ -2171,3 +2171,111 @@ def test_noncanonical_csr_duplicate_entries_exact_parity():
     assert max_dw < 1e-12, f"Non-canonical CSR weights drift: {max_dw}"
     assert sim_diff < 1e-12, f"Non-canonical CSR col_sd/simulate drift: {sim_diff}"
     assert int(np.sum(r_can.selected != r_dup.selected)) == 0
+
+
+def test_class4_sign_negation_symmetry():
+    """Class-4 sign-negation invariance: max|W(-X) - W(X)| < 1e-11 on both nonnegative and centered continuous data."""
+    rng = np.random.default_rng(109)
+    n, g, t = 140, 48, 12
+    z = rng.normal(0.0, 1.0, size=(n, g))
+    for k in range(4):
+        z[:, t + k] = 0.75 * z[:, k] + 0.65 * rng.normal(0.0, 1.0, size=n)
+    x_pos = np.exp(0.8 * z)
+    r_p = Nomos(device="cpu", seed=42).fit(x_pos, tf_names=list(range(t)), compute_fdr=False)
+    r_n = Nomos(device="cpu", seed=42).fit(-x_pos, tf_names=list(range(t)), compute_fdr=False)
+    diff_pos = float(np.max(np.abs(r_n.weights - r_p.weights)))
+    assert diff_pos < 1e-11, f"Nonnegative sign-negation asymmetry too large: {diff_pos:.3e}"
+
+    x_cen = rng.normal(0.0, 1.0, size=(n, g))
+    rc_p = Nomos(device="cpu", seed=42).fit(x_cen, tf_names=list(range(t)), compute_fdr=False)
+    rc_n = Nomos(device="cpu", seed=42).fit(-x_cen, tf_names=list(range(t)), compute_fdr=False)
+    diff_cen = float(np.max(np.abs(rc_n.weights - rc_p.weights)))
+    assert diff_cen < 1e-11, f"Centered sign-negation asymmetry too large: {diff_cen:.3e}"
+
+
+def test_channel_d_equal_depth_per_cell_zscore_zero_fp():
+    """Equal-depth (r=1.0) per-cell z-scored log1p null must produce 0 false discoveries under Poisson-binomial Channel D."""
+    rng = np.random.default_rng(11)
+    n_c, n_a, a_sz, g = 2500, 6, 250, 400
+    n_tot = n_c + n_a * a_sz
+    p_g = rng.lognormal(0.0, 0.9, size=g)
+    p_g /= p_g.sum()
+    L = 2000.0 * np.exp(rng.normal(0.0, 0.4, size=n_tot))
+    X = rng.poisson(L[:, None] * p_g[None, :]).astype(np.float64)
+    labels = np.array(["ctrl"] * n_c + [f"g{a}" for a in range(n_a) for _ in range(a_sz)])
+    for a in range(n_a):
+        X[n_c + a * a_sz : n_c + (a + 1) * a_sz, a] = 0.0
+    rs = np.maximum(X.sum(axis=1, keepdims=True), 1.0)
+    lp = np.log1p(1e4 * X / rs)
+    M = (lp - lp.mean(axis=1, keepdims=True)) / np.maximum(lp.std(axis=1, keepdims=True), 1e-8)
+    gnames = [f"g{j}" for j in range(g)]
+    res = Nomos(device="cpu", seed=42).fit(
+        M, gene_names=gnames, tf_names=[f"g{a}" for a in range(n_a)],
+        perturbation_key=labels, control_label="ctrl", compute_fdr=True,
+    )
+    calls = int(np.asarray(res.selected).sum())
+    assert calls == 0, f"Expected 0 FP on equal-depth per_cell_zscore_lp null, got {calls}"
+
+
+def test_exact_1024_eigensolve_and_fp32_orth_parity():
+    """Medium-G (128 < G <= 1024) primal and dual eigensolves match exact torch.linalg.eigh to < 1e-11."""
+    import torch
+    from nomos._response import _det_orthonormal_cols, _dual_subspace_and_moments, _primal_subspace_and_moments
+
+    rng = np.random.default_rng(51)
+    n, g, t = 220, 320, 24
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    z_np = rng.normal(0.0, 1.0, size=(n, g))
+    z_np -= z_np.mean(axis=0, keepdims=True)
+    z_np /= np.linalg.norm(z_np, axis=0, keepdims=True)
+    z_t = torch.as_tensor(z_np, dtype=torch.float64, device=dev)
+    gram_t = 0.5 * ((z_t.T @ z_t) + (z_t.T @ z_t).T)
+    act = torch.ones(g, dtype=torch.bool, device=dev)
+    tf = torch.arange(t, dtype=torch.long, device=dev)
+
+    ev_ref = torch.linalg.eigh(gram_t.cpu())[0].clamp_min(0.0).flip(0)[:128]
+    p_info = _primal_subspace_and_moments(gram_t, act, tf, n, dev)
+    d_info = _dual_subspace_and_moments(z_t, act, tf, n, dev)
+    err_p = float((p_info["ev_k"].cpu() - ev_ref).abs().max().item())
+    err_d = float((d_info["ev_k"].cpu() - ev_ref).abs().max().item())
+    assert err_p < 1e-11, f"Primal exact eigensolve error {err_p:.3e} >= 1e-11"
+    assert err_d < 1e-11, f"Dual exact eigensolve error {err_d:.3e} >= 1e-11"
+
+    k_big = torch.as_tensor(rng.normal(0.0, 1.0, size=(1200, 96)), dtype=torch.float64, device=dev)
+    q = _det_orthonormal_cols(k_big, 64)
+    assert q.shape == (1200, 64) and bool(torch.isfinite(q).all())
+    orth_err = float((q.T @ q - torch.eye(64, dtype=torch.float64, device=dev)).abs().max().item())
+    assert orth_err < 1e-5, f"_det_orthonormal_cols orthogonality error {orth_err:.3e}"
+
+
+def test_multibatch_technical_null_wmulti_zero():
+    """Pure 10-batch technical null with batch_key must yield w_multi = 1 - f_bio < 0.05 (batch shifts projected out of profile_sub)."""
+    rng = np.random.default_rng(314)
+    n_b, n_per = 10, 120
+    n_tot, g, t = n_b * n_per, 400, 20
+    batch = np.repeat(np.arange(n_b), n_per)
+    base_rate = rng.lognormal(0.0, 0.5, size=(1, g))
+    batch_mult = rng.lognormal(0.0, 0.7, size=(n_b, g))
+    X = rng.poisson(base_rate * batch_mult[batch]).astype(np.float64)
+    res = Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(t)), batch_key=batch, compute_fdr=False)
+    wm = 1.0 - float(res.diagnostics["f_bio"])
+    assert wm < 0.05, f"Technical batch effects leaked into w_multi={wm:.4f} (expected < 0.05)"
+
+
+def test_boxcox_smooth_near_zero_negative_perturbation():
+    """Tiny -1e-6 entry per column on nonnegative data must not cause a discontinuous weight jump in Box-Cox/knockout."""
+    rng = np.random.default_rng(2025)
+    n, g, t = 140, 48, 12
+    z = rng.normal(0.0, 1.0, size=(n, g))
+    for k in range(4):
+        z[:, t + k] = 0.75 * z[:, k] + 0.65 * rng.normal(0.0, 1.0, size=n)
+    x_pos = np.exp(0.8 * z)
+    for j in range(g):
+        x_pos[j % n, j] = 1e-6
+    x_eps = x_pos.copy()
+    for j in range(g):
+        x_eps[j % n, j] = -1e-6
+    r0 = Nomos(device="cpu", seed=42).fit(x_pos, tf_names=list(range(t)), compute_fdr=False)
+    r1 = Nomos(device="cpu", seed=42).fit(x_eps, tf_names=list(range(t)), compute_fdr=False)
+    rel_diff = float(np.linalg.norm(r1.weights - r0.weights) / max(np.linalg.norm(r0.weights), 1e-12))
+    assert rel_diff < 1e-2, f"Discontinuous near-zero negative jump: rel_diff={rel_diff:.4f}"
