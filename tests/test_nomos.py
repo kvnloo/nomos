@@ -1915,3 +1915,259 @@ def test_signed_arm_depth_mixed_planted_power_pearson_and_shifted():
             fdp = fp / max(tp + fp, 1)
             assert tp >= 30, f"{nm} ratio={ratio} low recall tp={tp}/36"
             assert fdp <= 0.10, f"{nm} ratio={ratio} high FDP={fdp:.3f} (tp={tp}, fp={fp})"
+
+
+def test_signed_arm_depth_clr_400g_and_1000g():
+    """CLR-transformed counts (400g at 0.5x/1.0x/2.0x and 1,000g at 0.5x) must give 0 FP via Channel D."""
+    for g_sz, ratios in ((400, (0.5, 1.0, 2.0)), (1000, (0.5,))):
+        for ratio in ratios:
+            rng = np.random.default_rng(11)
+            n_c, n_a, a_sz = 2500, 6, 250
+            n_tot = n_c + n_a * a_sz
+            p_g = rng.lognormal(0.0, 0.9, size=g_sz)
+            p_g /= p_g.sum()
+            L = 2000.0 * np.exp(rng.normal(0.0, 0.4, size=n_tot))
+            L[n_c:] *= float(ratio)
+            X = rng.poisson(L[:, None] * p_g[None, :]).astype(np.float64)
+            cond = np.array(["control"] * n_tot, dtype=object)
+            for k in range(n_a):
+                r0 = n_c + k * a_sz
+                cond[r0 : r0 + a_sz] = f"G{k}"
+                X[r0 : r0 + a_sz, k] = 0.0
+            lp = np.log1p(X)
+            clr = (lp - lp.mean(axis=1, keepdims=True)).astype(np.float32)
+            r = Nomos(seed=42).fit(clr, tf_names=[f"G{i}" for i in range(n_a)], gene_names=[f"G{i}" for i in range(g_sz)], perturbation_key=cond, control_label="control", compute_fdr=True)
+            assert int(np.asarray(r.selected).sum()) == 0, f"CLR g={g_sz} ratio={ratio} leaked calls"
+
+
+def test_signed_arm_depth_row_centered_and_per_cell_zscore():
+    """Row-centered log1p(CP10k) and per-cell z-scored log1p(CP10k) at 0.5x/2.0x arm depth must give 0 FP."""
+    for ratio in (0.5, 2.0):
+        rng = np.random.default_rng(11)
+        n_c, n_a, a_sz, g = 2500, 6, 250, 400
+        n_tot = n_c + n_a * a_sz
+        p_g = rng.lognormal(0.0, 0.9, size=g)
+        p_g /= p_g.sum()
+        L = 2000.0 * np.exp(rng.normal(0.0, 0.4, size=n_tot))
+        L[n_c:] *= float(ratio)
+        X = rng.poisson(L[:, None] * p_g[None, :]).astype(np.float64)
+        cond = np.array(["control"] * n_tot, dtype=object)
+        for k in range(n_a):
+            r0 = n_c + k * a_sz
+            cond[r0 : r0 + a_sz] = f"G{k}"
+            X[r0 : r0 + a_sz, k] = 0.0
+        L1 = np.log1p(1e4 * X / np.maximum(X.sum(axis=1, keepdims=True), 1.0))
+        rc = (L1 - L1.mean(axis=1, keepdims=True)).astype(np.float32)
+        cz = ((L1 - L1.mean(axis=1, keepdims=True)) / np.maximum(L1.std(axis=1, keepdims=True), 1e-8)).astype(np.float32)
+        tfs = [f"G{i}" for i in range(n_a)]
+        gns = [f"G{i}" for i in range(g)]
+        for nm, M in (("row_centered", rc), ("per_cell_zscore", cz)):
+            r = Nomos(seed=42).fit(M, tf_names=tfs, gene_names=gns, perturbation_key=cond, control_label="control", compute_fdr=True)
+            assert int(np.asarray(r.selected).sum()) == 0, f"{nm} ratio={ratio} leaked calls"
+
+
+def test_channel_d_clr_planted_recall_zero_fp():
+    """Channel D must preserve strong mixed-sign planted recall (>= 28/36 TP, FDP <= 0.10) on CLR with 0.5x arm-depth thinning."""
+    rng = np.random.default_rng(77)
+    n_c, n_a, a_sz, g = 2500, 6, 250, 400
+    n_tot = n_c + n_a * a_sz
+    p_g = rng.lognormal(0.0, 0.6, size=g)
+    p_g /= p_g.sum()
+    L = 2000.0 * np.exp(rng.normal(0.0, 0.35, size=n_tot))
+    L[n_c:] *= 0.5
+    rate = L[:, None] * p_g[None, :]
+    cond = np.array(["control"] * n_tot, dtype=object)
+    tmask = np.zeros((n_a, g), dtype=bool)
+    for k in range(n_a):
+        r0 = n_c + k * a_sz
+        cond[r0 : r0 + a_sz] = f"G{k}"
+        rate[r0 : r0 + a_sz, k] *= 0.05
+        tgts = np.arange(n_a + k * 6, n_a + (k + 1) * 6)
+        rate[r0 : r0 + a_sz, tgts[:3]] *= 3.0
+        rate[r0 : r0 + a_sz, tgts[3:]] *= 0.30
+        tmask[k, tgts] = True
+    X = rng.poisson(rate).astype(np.float64)
+    lx = np.log1p(X)
+    clr = lx - lx.mean(axis=1, keepdims=True)
+    s = np.asarray(
+        Nomos(seed=42).fit(
+            clr.astype(np.float32), tf_names=[f"G{i}" for i in range(n_a)], gene_names=[f"G{i}" for i in range(g)],
+            perturbation_key=cond, control_label="control", compute_fdr=True
+        ).selected
+    )
+    tp = int((s & tmask).sum())
+    fp = int((s & ~tmask).sum())
+    fdp = fp / max(tp + fp, 1)
+    assert tp >= 28, f"CLR planted recall too low: tp={tp}/36"
+    assert fdp <= 0.10, f"CLR planted high FDP={fdp:.3f} (tp={tp}, fp={fp})"
+
+
+def test_identifiable_1tf_and_2tf_confounders_zero_fp():
+    """Unmeasured 1-TF and 2-TF identifiable latent confounders (Gaussian & count) must return 0 false calls."""
+    rng = np.random.default_rng(101)
+    n, g, t = 2500, 200, 20
+    # 1-TF confounder affecting 1 TF and 60 non-TF genes (Gaussian + Poisson counts)
+    for n_load_tf in (1, 2):
+        u = rng.normal(size=(n, 1))
+        w_g = np.zeros((1, g), dtype=np.float64)
+        w_g[0, :n_load_tf] = 0.85
+        w_g[0, t : t + 60] = 0.85
+        X_g = u @ w_g + 0.5 * rng.normal(size=(n, g))
+        r_g = Nomos(seed=42).fit(X_g.astype(np.float32), tf_names=list(range(t)), compute_fdr=True)
+        assert int(np.asarray(r_g.selected).sum()) == 0, f"{n_load_tf}-TF Gaussian confounder leaked FP"
+
+        log_rate = np.log(4.0) + 0.75 * (u @ w_g)
+        X_c = rng.poisson(np.exp(np.clip(log_rate, -5.0, 5.0))).astype(np.float32)
+        r_c = Nomos(seed=42).fit(X_c, tf_names=list(range(t)), compute_fdr=True)
+        assert int(np.asarray(r_c.selected).sum()) == 0, f"{n_load_tf}-TF count confounder leaked FP"
+
+
+def test_small_t_confounders_t2_and_t3_zero_fp():
+    """Small regulator sets (T=2 and T=3) with broad latent confounders must return 0 false calls (guards column shrinkage)."""
+    rng = np.random.default_rng(202)
+    n, g = 2500, 150
+    for t in (2, 3):
+        u = rng.normal(size=(n, 1))
+        w = np.zeros((1, g), dtype=np.float64)
+        w[0, :t] = 0.85
+        w[0, t : t + 60] = 0.85
+        X_c = rng.poisson(np.exp(np.clip(np.log(3.0) + 0.7 * (u @ w), -4.0, 4.0))).astype(np.float32)
+        res = Nomos(seed=42).fit(X_c, tf_names=list(range(t)), compute_fdr=True)
+        assert int(np.asarray(res.selected).sum()) == 0, f"T={t} confounder leaked FP={int(np.asarray(res.selected).sum())}"
+
+
+def test_exposure_link_n20000_cp10k_log1p_exact_parity():
+    """At N=20,000, exact real-row exposure link fit must recover c_link ~= 0 on raw/CP10k and log-link on log1p."""
+    import torch
+    from nomos._measurement import _ActiveColumnView, _fit_exposure_link
+
+    rng = np.random.default_rng(303)
+    n, g = 20000, 60
+    p_g = rng.lognormal(0.0, 0.8, size=(1, g)); p_g /= p_g.sum()
+    L = rng.lognormal(np.log(600.0), 0.5, size=(n, 1))
+    X_raw = rng.poisson(L @ p_g).astype(np.float32)
+    rs = np.maximum(X_raw.sum(axis=1, keepdims=True), 1.0)
+    X_cp = (1e4 * X_raw / rs).astype(np.float32)
+    X_lp = np.log1p(X_cp).astype(np.float32)
+
+    dev = torch.device("cpu")
+    def _link_of(arr):
+        v = _ActiveColumnView(arr, np.arange(g, dtype=np.int64))
+        ab = np.abs(arr.astype(np.float64))
+        keys = ((ab != 0).sum(axis=1), ab.sum(axis=1), (ab ** 2).sum(axis=1), (ab ** 3).sum(axis=1), (ab ** 4).sum(axis=1))
+        return _fit_exposure_link(v, float(ab.max()), keys, dev)
+
+    c_raw = _link_of(X_raw)
+    c_cp = _link_of(X_cp)
+    c_lp = _link_of(X_lp)
+    assert c_raw < 1.5 and c_cp < 1.5, f"Expected near-linear link on raw/CP10k at N=20k, got raw={c_raw}, cp={c_cp}"
+    assert c_lp > 3.0, f"Expected strong log-link recovery on log1p(CP10k) at N=20k, got {c_lp}"
+
+
+def test_strong_beta_regulon_monotonicity():
+    """Increasing causal effect strength beta=(0.5, 1.0, 2.0, 3.0) on a true TF regulon must maintain full recall without DPI collapse."""
+    rng = np.random.default_rng(404)
+    n, g, t, k_tgt = 1500, 150, 15, 25
+    recalls = []
+    for beta in (0.5, 1.0, 2.0, 3.0):
+        X = rng.normal(size=(n, g))
+        X[:, t : t + k_tgt] += beta * X[:, 0:1]
+        res = Nomos(seed=42).fit(X.astype(np.float32), tf_names=list(range(t)), compute_fdr=True)
+        s = np.asarray(res.selected)
+        tp = int(s[0, t : t + k_tgt].sum())
+        fp = int(s.sum()) - tp
+        assert fp == 0, f"Strong beta={beta} leaked FP={fp}"
+        recalls.append(tp)
+    assert recalls[-1] >= k_tgt - 2 and min(recalls[1:]) >= k_tgt - 2, f"Non-monotone strong-beta drop: {recalls}"
+
+
+def test_predict_angular_no_inverse_e_tf_rank_inversion():
+    """_predict_angular must NOT rank TFs inversely by EIV reliability e_tf (guards against hidden=(1-e_u*e_v)/dim inversion)."""
+    import torch
+    from scipy.stats import spearmanr
+    from nomos._response import _predict_angular
+
+    rng = np.random.default_rng(505)
+    t, g = 40, 200
+    r = torch.as_tensor(rng.normal(0.0, 0.05, size=(t, g)), dtype=torch.float64)
+    # Plant varying TF reliability e_tf in [0.05, 0.90]
+    e_all = torch.full((g,), 0.4, dtype=torch.float64)
+    e_all[:t] = torch.linspace(0.05, 0.90, t, dtype=torch.float64)
+    tf = torch.arange(t, dtype=torch.long)
+    scale = torch.ones(g, dtype=torch.float64)
+    valid = torch.ones((t, g), dtype=torch.bool)
+    valid[tf, tf] = False
+    w = _predict_angular(r, torch.full((g,), 500.0, dtype=torch.float64), e_all, tf, scale, 500, valid).abs().numpy()
+    corrs = [spearmanr(w[:, j], e_all[:t].numpy()).statistic for j in range(t, g)]
+    med_corr = float(np.nanmedian(corrs))
+    assert med_corr > -0.25, f"Inverse-e_tf rank inversion detected in _predict_angular: median Spearman={med_corr:.4f}"
+
+
+
+def test_multibatch_wmulti_raw_lg_corr_no_batch_leak():
+    """Multi-lineage multi-batch atlas (w_multi > 0.5) with batch_key must not leak fake batch edges via raw_lg_corr."""
+    rng = np.random.default_rng(2026)
+    n_lin, n_per = 22, 110
+    n_tot = n_lin * n_per
+    g_tot, t_tot = 1400, 66
+    batch = np.array([i % 2 for i in range(n_tot)], dtype=int)
+    lin = np.repeat(np.arange(n_lin), n_per)
+    # 22 sparse, strongly separated lineages (drives high cell-cosine kurtosis -> w_multi > 0.5)
+    rate = np.full((n_tot, g_tot), 0.04, dtype=np.float64)
+    for k in range(n_lin):
+        m_lin = lin == k
+        tfs_k = np.arange(k * 3, (k + 1) * 3)
+        tgts_k = np.arange(t_tot + k * 40, t_tot + (k + 1) * 40)
+        rate[np.ix_(m_lin, tfs_k)] += 2.5
+        rate[np.ix_(m_lin, tgts_k)] += 2.5
+    # Pure technical batch shift on 10 batch TFs & 100 batch-only non-TF genes (zero biological coupling!)
+    b_tfs = np.arange(t_tot - 10, t_tot)
+    b_genes = np.arange(g_tot - 100, g_tot)
+    m_b1 = batch == 1
+    rate[np.ix_(m_b1, b_tfs)] += 6.0
+    rate[np.ix_(m_b1, b_genes)] += 6.0
+    X = rng.poisson(rate).astype(np.float32)
+
+    res = Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(t_tot)), batch_key=batch, compute_fdr=False)
+    W = np.abs(res.weights)
+    # Check both Top-500 fake batch edges AND ROC-AUC of batch-only fake edges vs background non-edges
+    flat_idx = np.argpartition(W.ravel(), -500)[-500:]
+    top_rows, top_cols = np.unravel_index(flat_idx, W.shape)
+    fake_in_top500 = int(np.sum(np.isin(top_rows, b_tfs) & np.isin(top_cols, b_genes)))
+    fake_scores = W[np.ix_(b_tfs, b_genes)].ravel()
+    bg_genes = np.arange(t_tot + n_lin * 40, g_tot - 100)
+    bg_scores = W[np.ix_(b_tfs, bg_genes)].ravel()
+    # Mann-Whitney AUC of fake batch edges over neutral background edges
+    auc_batch = float(np.mean(fake_scores[:, None] > bg_scores[None, :]))
+    assert fake_in_top500 <= 2 and auc_batch < 0.85, (
+        f"Multi-batch raw_lg_corr leaked batch confounding: top500={fake_in_top500}, batch_fake_auc={auc_batch:.4f}"
+    )
+
+
+def test_noncanonical_csr_duplicate_entries_exact_parity():
+    """Valid SciPy CSR with unsummed duplicate (row, col) entries must match canonical summed CSR bit-for-bit."""
+    from scipy import sparse
+
+    rng = np.random.default_rng(91)
+    n, g = 250, 60
+    X = rng.poisson(2.5, size=(n, g)).astype(np.float64)
+    X[:, 10:15] += rng.poisson(2.0, size=(n, 5)) * (X[:, [0]] > 1)
+    csr_can = sparse.csr_matrix(X)
+    assert csr_can.has_canonical_format
+    # Construct valid SciPy CSR with unsummed duplicate (row, col) indices summing to the exact same matrix X
+    indptr_d = csr_can.indptr * 2
+    indices_d = np.repeat(csr_can.indices, 2)
+    data_d = np.empty(csr_can.data.size * 2, dtype=np.float64)
+    data_d[0::2] = 0.4 * csr_can.data
+    data_d[1::2] = 0.6 * csr_can.data
+    csr_dup = sparse.csr_matrix((data_d, indices_d, indptr_d), shape=(n, g))
+    assert not csr_dup.has_canonical_format
+    assert float(np.max(np.abs(csr_dup.toarray() - X))) < 1e-14
+
+    r_can = Nomos(device="cpu", seed=42).fit(csr_can, tf_names=list(range(8)), compute_fdr=True)
+    r_dup = Nomos(device="cpu", seed=42).fit(csr_dup, tf_names=list(range(8)), compute_fdr=True)
+    max_dw = float(np.max(np.abs(r_can.weights - r_dup.weights)))
+    sim_diff = float(np.max(np.abs(r_can.simulate_perturbation({0: -1.0}, as_series=False) - r_dup.simulate_perturbation({0: -1.0}, as_series=False))))
+    assert max_dw < 1e-12, f"Non-canonical CSR weights drift: {max_dw}"
+    assert sim_diff < 1e-12, f"Non-canonical CSR col_sd/simulate drift: {sim_diff}"
+    assert int(np.sum(r_can.selected != r_dup.selected)) == 0

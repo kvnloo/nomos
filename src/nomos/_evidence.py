@@ -386,16 +386,31 @@ def conditional_ranks(
     nu_pair = np.clip(dt_np(1.0) / vw_max - dt_np(3.0), dt_np(0.0), dt_np(nu_hom))
     del vw_max
 
-    sqrt_nu = np.sqrt(nu_pair)
-    del nu_pair
-    np.clip(p_min, dt_np(0.0), dt_np(0.999999), out=p_min)
-    np.arctanh(p_min, out=p_min)
-    p_min *= sqrt_nu
-    z_full = p_min
+    use_gpu_q = (device.type == "cuda") and ((t_len * g) > 250_000)
+    if use_gpu_q:
+        sn_g = torch.as_tensor(nu_pair, dtype=torch.float32, device=device).sqrt_()
+        sqrt_nu = sn_g.cpu().numpy().astype(dt_np, copy=False)
+        del nu_pair
+        pm_g = torch.as_tensor(p_min, dtype=torch.float32, device=device).clamp_(0.0, 0.999999)
+        pm_g.atanh_().mul_(sn_g)
+        z_full = pm_g.cpu().numpy().astype(dt_np, copy=False)
+        del pm_g
+        pu_g = torch.as_tensor(p_unmasked, dtype=torch.float32, device=device).clamp_(0.0, 0.999999)
+        pu_g.atanh_().mul_(sn_g)
+        z_unm = pu_g.cpu().numpy().astype(dt_np, copy=False)
+        del pu_g, sn_g
+        torch.cuda.empty_cache()
+    else:
+        sqrt_nu = np.sqrt(nu_pair)
+        del nu_pair
+        np.clip(p_min, dt_np(0.0), dt_np(0.999999), out=p_min)
+        np.arctanh(p_min, out=p_min)
+        p_min *= sqrt_nu
+        z_full = p_min
 
-    np.arctanh(p_unmasked, out=p_unmasked)
-    p_unmasked *= sqrt_nu
-    z_unm = p_unmasked
+        np.arctanh(p_unmasked, out=p_unmasked)
+        p_unmasked *= sqrt_nu
+        z_unm = p_unmasked
 
     z_unm_inc = z_unm[included]
     if z_unm_inc.size == 0:
@@ -403,11 +418,17 @@ def conditional_ranks(
 
     q50_hn = float(ndtri(0.75))
     q75_hn = float(ndtri(0.875))
-    sig0 = max(
-        1.0,
-        float(np.quantile(z_unm_inc, 0.50)) / q50_hn,
-        float(np.quantile(z_unm_inc, 0.75)) / q75_hn,
-    )
+    if use_gpu_q:
+        zu_g = torch.as_tensor(z_unm_inc, dtype=torch.float32, device=device)
+        qs_g = torch.quantile(zu_g, torch.tensor([0.50, 0.75], dtype=torch.float32, device=device))
+        sig0 = max(1.0, float(qs_g[0].item()) / q50_hn, float(qs_g[1].item()) / q75_hn)
+        del zu_g, qs_g
+    else:
+        sig0 = max(
+            1.0,
+            float(np.quantile(z_unm_inc, 0.50)) / q50_hn,
+            float(np.quantile(z_unm_inc, 0.75)) / q75_hn,
+        )
     del z_unm_inc
     z_sc = z_unm
     z_sc[~included] = dt_np(np.nan)
@@ -418,19 +439,48 @@ def conditional_ranks(
 
     med_r = np.full((t_len, 1), sig0, dtype=np.float64)
     has_r = n_row_valid[:, 0] > 0
-    if np.any(has_r):
-        r_q50 = np.nanquantile(z_sc[has_r], 0.50, axis=1) / q50_hn
-        q_row = max(0.75, 1.0 - 5.0 / max(math.sqrt(float(g)), 10.0))
-        r_qhi = np.nanquantile(z_sc[has_r], q_row, axis=1) / float(ndtri(0.5 + 0.5 * q_row))
-        med_r[has_r, 0] = np.maximum(r_q50, r_qhi)
     med_c = np.full((1, g), sig0, dtype=np.float64)
     has_c = n_col_valid[0, :] > 0
-    if np.any(has_c):
-        c_q50 = np.nanquantile(z_sc[:, has_c], 0.50, axis=0) / q50_hn
-        q_col = max(0.50, 1.0 - 2.5 / max(float(t_len), 4.0))
-        c_qhi = np.nanquantile(z_sc[:, has_c], q_col, axis=0) / float(ndtri(0.5 + 0.5 * q_col))
-        med_c[0, has_c] = np.maximum(c_q50, c_qhi)
-    del z_sc
+    q_row = max(0.75, 1.0 - 5.0 / max(math.sqrt(float(g)), 10.0))
+    dn_qrow = float(ndtri(0.5 + 0.5 * q_row))
+    q_col = max(0.50, 1.0 - 2.5 / max(float(t_len), 4.0))
+    dn_qcol = float(ndtri(0.5 + 0.5 * q_col))
+    if use_gpu_q:
+        z_g = torch.as_tensor(z_sc, dtype=torch.float32, device=device)
+        if np.any(has_r):
+            zr_g = z_g[torch.as_tensor(has_r, device=device)]
+            rq_g = torch.nanquantile(zr_g, torch.tensor([0.50, q_row], dtype=torch.float32, device=device), dim=1)
+            med_r[has_r, 0] = np.maximum(
+                rq_g[0].double().cpu().numpy() / q50_hn,
+                rq_g[1].double().cpu().numpy() / dn_qrow,
+            )
+            del zr_g, rq_g
+        if np.any(has_c):
+            hc_idx = np.where(has_c)[0]
+            qt_c = torch.tensor([0.50, q_col], dtype=torch.float32, device=device)
+            c_out = np.empty(hc_idx.size, dtype=np.float64)
+            for c0 in range(0, hc_idx.size, 8192):
+                c1 = min(hc_idx.size, c0 + 8192)
+                zc_g = z_g[:, torch.as_tensor(hc_idx[c0:c1], dtype=torch.long, device=device)]
+                cq_g = torch.nanquantile(zc_g, qt_c, dim=0)
+                c_out[c0:c1] = np.maximum(
+                    cq_g[0].double().cpu().numpy() / q50_hn,
+                    cq_g[1].double().cpu().numpy() / dn_qcol,
+                )
+                del zc_g, cq_g
+            med_c[0, has_c] = c_out
+        del z_g, z_sc
+        torch.cuda.empty_cache()
+    else:
+        if np.any(has_r):
+            r_q50 = np.nanquantile(z_sc[has_r], 0.50, axis=1) / q50_hn
+            r_qhi = np.nanquantile(z_sc[has_r], q_row, axis=1) / dn_qrow
+            med_r[has_r, 0] = np.maximum(r_q50, r_qhi)
+        if np.any(has_c):
+            c_q50 = np.nanquantile(z_sc[:, has_c], 0.50, axis=0) / q50_hn
+            c_qhi = np.nanquantile(z_sc[:, has_c], q_col, axis=0) / dn_qcol
+            med_c[0, has_c] = np.maximum(c_q50, c_qhi)
+        del z_sc
     med_r = np.where(np.isfinite(med_r), np.maximum(med_r, sig0), sig0)
     med_c = np.where(np.isfinite(med_c), np.maximum(med_c, sig0), sig0)
     sr = ((1.0 - w_row) * sig0 + w_row * med_r).astype(dt_np)
@@ -497,12 +547,12 @@ _HOEFFDING_EXP_THETAS = np.exp(_HOEFFDING_THETAS)
 
 
 def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Pooled, permutation-invariant 3-channel SNR-fused depth proxy for signed matrices.
+    """Pooled, permutation-invariant 4-channel SNR-fused depth proxy for signed matrices.
 
-    Combines (A) tied-floor complementary log-log detection, (B) inverse-variance weighted
-    column-centered log(-X) on non-floor negatives (recovering 0.5*log(L_i) on Pearson residuals
-    even at high UMI depth), and (C) 50%-breakdown column-standardized row median (exact depth on
-    dense shifted/background-subtracted matrices and immune to target-shift colliders).
+    Combines (A) column tied-floor cloglog detection, (B) inverse-variance weighted column-centered
+    log(-X) on non-floor negatives (Pearson residuals at high UMI depth), (C) 50%-breakdown
+    column-standardized row median (dense shifted matrices), and (D) row-minimum tie-fraction cloglog
+    (CLR, row-centered log1p, per-cell z-score).
     """
     na = int(pa_loo.shape[0])
     nz = int(pz_loo.shape[0])
@@ -550,7 +600,7 @@ def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndar
         if sd_i > 1e-6:
             res_sq = np.where(neg_m, (d_ln - s_ivw[:, None]) ** 2, 0.0)
             noise_var_row = (res_sq * (w_j[None, :] ** 2)).sum(axis=1) / np.maximum(den * den, 1e-12)
-            snr_ivw = float(np.var(s_ivw)) / max(float(np.mean(noise_var_row)), 1e-12)
+            snr_ivw = max(float(np.var(s_ivw)) / max(float(np.mean(noise_var_row)), 1e-12) - 1.0, 0.0)
             a_iv = 2.0 * (s_ivw - float(s_ivw.mean()))
 
     # Channel C: 50%-breakdown column-standardized row median
@@ -570,8 +620,21 @@ def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndar
             sd_m = max(math.sqrt(var_rm), 1e-12)
             a_med = (r_med - float(r_med.mean())) * (0.35 / sd_m)
 
+    # Channel D: row-minimum tie-fraction cloglog (survives CLR, row-centered log1p, per-cell z-score)
+    r_min = all_l.min(axis=1, keepdims=True)
+    r_span = np.maximum(all_l.max(axis=1, keepdims=True) - r_min, 1e-12)
+    at_rmin = all_l <= (r_min + 1e-3 * r_span)
+    f_rmin = at_rmin.mean(axis=1)
+    f_rm_bar = float(f_rmin.mean())
+    var_bin_rm = f_rm_bar * (1.0 - f_rm_bar) / max(float(all_l.shape[1]), 1.0)
+    snr_rm = max(float(np.var(f_rmin)) / max(var_bin_rm, 1e-12) - 1.0, 0.0)
+    a_rm = np.zeros(ntot, dtype=np.float64)
+    if snr_rm > 1e-6:
+        s_rm = np.log(-np.log(np.clip(f_rmin, 1e-6, 1.0 - 1e-6)))
+        a_rm = s_rm - float(s_rm.mean())
+
     # Smooth SNR-weighted fusion aligned to highest-SNR anchor channel
-    chans = ((snr_fl, a_fl), (snr_ivw, a_iv), (snr_med, a_med))
+    chans = ((snr_fl, a_fl), (snr_ivw, a_iv), (snr_med, a_med), (snr_rm, a_rm))
     best_snr, best_v = max(chans, key=lambda x: x[0])
     if best_snr > 1e-6:
         b_sd = max(float(best_v.std()), 1e-12)

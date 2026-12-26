@@ -9,6 +9,14 @@ from scipy.special import ndtri
 import torch
 
 
+def _fast_eigh(m: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact float64 symmetric eigendecomposition (uses multi-core CPU LAPACK above 384x384 on CUDA to avoid L4 1:64 FP64 stall)."""
+    if m.device.type == "cuda" and m.dtype == torch.float64 and 384 < int(m.shape[0]) <= 2048:
+        ev_c, vec_c = torch.linalg.eigh(m.cpu())
+        return ev_c.to(m.device), vec_c.to(m.device)
+    return torch.linalg.eigh(m)
+
+
 def _det_median(x: torch.Tensor, dim: int = -1, keepdim: bool = False) -> torch.Tensor:
     """Deterministic median across both CPU and CUDA backends."""
     if x.ndim == 1 and dim in (-1, 0):
@@ -131,8 +139,9 @@ def _predict_angular(
     scale: torch.Tensor,
     dim: int,
     valid: torch.Tensor,
+    r_tail: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Spherical angular Bayes-factor posterior with tiled low-VRAM Jeffreys-simplex competition."""
+    """Spherical angular Bayes-factor posterior with EIV-neutral target scaling and bounded James-Stein tail."""
     active = scale > 0
     if not bool(active.any()) or not bool(valid.any()):
         return torch.zeros_like(r)
@@ -231,21 +240,30 @@ def _predict_angular(
     g_act = max(int(active.sum().item()), 1)
     tol = torch.finfo(torch.float64).eps * g_act
     e_tf = e[tf, None].double()
+    e_bar_t = float(e_tf.mean().item())
     tiny = torch.finfo(torch.float64).tiny
+    r_ref = r if r_tail is None else r_tail
 
     for j0 in range(0, g_len, blk):
         sl = slice(j0, min(j0 + blk, g_len))
         fac_d = factors[:, sl].double()
         mass = p[:, None] * fac_d
         prob = mass[:-1] / mass.sum(dim=0, keepdim=True).clamp_min(tiny)
-        known = e_tf * e[None, sl].double()
-        observed = known * prob * energy_all[:, sl].double()
-        hidden = (1.0 - known) / float(max(dim, 1))
+        e_j = e[None, sl].double()
+        known = e_tf * e_j
+        nu_sl = nu[sl].double()[None, :] if nu.ndim == 1 else nu[:, sl].double()
         r_sl = r[:, sl].double()
+        rt_sl = r_ref[:, sl].double()
         v_sl = valid[:, sl]
+        # Target-only reliability (e_bar_t * e_j) + monotone James-Stein tail (eliminates inverse-e_tf rank inversion)
+        observed = (e_bar_t * e_j) * prob * energy_all[:, sl].double()
+        floor_j = (1.0 - e_bar_t * e_j) / float(max(dim, 1))
+        r2_t = rt_sl.square()
+        js_frac = (nu_sl * r2_t) / (1.0 + nu_sl * r2_t)
+        tail = floor_j * (0.75 + 0.25 * js_frac)
         out[:, sl] = torch.where(
             v_sl & (r_sl.abs() > tol) & (known > 0),
-            r_sl.sign() * (observed + hidden).sqrt() * scale[None, sl].double(),
+            r_sl.sign() * (observed + tail).sqrt() * scale[None, sl].double(),
             0.0,
         )
     del factors, energy_all
@@ -296,7 +314,7 @@ def _primal_subspace_and_moments(
     g = int(active.numel())
     g_act = int(active.sum().item())
     t = int(tf.numel())
-    use_f32 = g > 4096
+    use_f32 = (g > 4096) or ((g > 3300) and (device.type == "cuda"))
     if use_f32:
         act_f = active.to(torch.float32)
         c_gpu = gram_src.to(device=device, dtype=torch.float32)
@@ -966,7 +984,7 @@ def _loo_gcv_lava_gram(rep_lg, active: torch.Tensor, tf: torch.Tensor, n_obs: in
     t = int(tf.numel())
     r_tt, r_tg, dc = _extract_rtt_rtg(rep_lg, active, tf, device)
 
-    evt_c, vt_c = torch.linalg.eigh(r_tt)
+    evt_c, vt_c = _fast_eigh(r_tt)
     w_car = ((vt_c * (evt_c.clamp_min(0.0) + 0.20).pow(-0.5)[None, :]) @ vt_c.T) @ r_tg
     w_car[torch.arange(t, device=device), tf] = 0.0
 
@@ -992,7 +1010,7 @@ def _loo_gcv_lava_gram(rep_lg, active: torch.Tensor, tf: torch.Tensor, n_obs: in
             else:
                 gram_n = (z_ntf.float() @ z_ntf.float().T).double() if (m_rows * gn) > 15_000_000 else (z_ntf.double() @ z_ntf.double().T)
                 gram_n = 0.5 * (gram_n + gram_n.T)
-                ev_n, v_n = torch.linalg.eigh(gram_n)
+                ev_n, v_n = _fast_eigh(gram_n)
                 ev_n, v_n = ev_n.clamp_min(0.0).flip(0), v_n.flip(1)
                 ms = min(n_obs, gn)
                 bmp = float(ms) / float(max(n_obs, gn))
@@ -1010,7 +1028,7 @@ def _loo_gcv_lava_gram(rep_lg, active: torch.Tensor, tf: torch.Tensor, n_obs: in
 
         if sk.numel() > 0:
             utr_tf = utr[:, tf]
-            ev_rt, v_rt = torch.linalg.eigh(r_tt)
+            ev_rt, v_rt = _fast_eigh(r_tt)
             inv_rt = torch.where(ev_rt > 1e-8, 1.0 / ev_rt.clamp_min(1e-8), 0.0)
             r2_j = (((utr_tf @ v_rt).square()) * inv_rt[None, :]).sum(dim=1).clamp(0.0, 1.0)
             ut2 = utr_tf.square()
@@ -1029,7 +1047,7 @@ def _loo_gcv_lava_gram(rep_lg, active: torch.Tensor, tf: torch.Tensor, n_obs: in
     inv_tf = torch.rsqrt(torch.diagonal(r_tt).clamp_min(1e-8))
     xtx = r_tt * (inv_tf[:, None] * inv_tf[None, :])
     xty = r_tg * inv_tf[:, None]
-    ev, v_e = torch.linalg.eigh(0.5 * (xtx + xtx.T))
+    ev, v_e = _fast_eigh(0.5 * (xtx + xtx.T))
     s2 = ev.clamp_min(0.0)
     vty = v_e.T @ xty
     pos = s2 > 1e-8
@@ -1122,7 +1140,7 @@ def _deconfound_rep_sq(
         if m_rows < gn_d:
             kd = (z_ntf.float() @ z_ntf.float().T).double() if (m_rows * gn_d) > 15_000_000 else (z_ntf.double() @ z_ntf.double().T)
             kd = 0.5 * (kd + kd.T)
-            ev_n, u_n = torch.linalg.eigh(kd)
+            ev_n, u_n = _fast_eigh(kd)
             del kd
             ev_n, u_n = ev_n.clamp_min(0.0).flip(0), u_n.flip(1)
             ms = min(n_obs, gn_d)
@@ -1150,7 +1168,7 @@ def _deconfound_rep_sq(
         return rep_sq, dc_clean, 0.0
 
     utr_tf = utr[:, tf]
-    ev_rt, v_rt = torch.linalg.eigh(r_tt0)
+    ev_rt, v_rt = _fast_eigh(r_tt0)
     inv_rt = torch.where(ev_rt > 1e-8, 1.0 / ev_rt.clamp_min(1e-8), 0.0)
     r2_j = (((utr_tf @ v_rt).square()) * inv_rt[None, :]).sum(dim=1).clamp(0.0, 1.0)
     ut2 = utr_tf.square()
@@ -1326,7 +1344,7 @@ def schur_cate_partial_from_rep(
             dc = zm_d.square().sum(dim=0)
             del zm_d, ztf_d
 
-    ev_t, v_t = torch.linalg.eigh(c_tt)
+    ev_t, v_t = _fast_eigh(c_tt)
     s2 = ev_t.clamp_min(0.0)
     pos_t = s2 > (1e-8 * max(float(s2.max().item()) if s2.numel() > 0 else 1e-8, 1e-8))
     if gn < 3 or t == 0 or not bool(pos_t.any()):
@@ -1373,7 +1391,7 @@ def schur_cate_partial_from_rep(
         r_mat = (g_nn - c_tn.T @ b_unrot) * (inv_rsd[:, None] * inv_rsd[None, :])
         r_mat = 0.5 * (r_mat + r_mat.T)
         del g_nn
-        ev_r, v_r = torch.linalg.eigh(r_mat)
+        ev_r, v_r = _fast_eigh(r_mat)
         del r_mat
         ev_r, v_r = ev_r.clamp_min(0.0).flip(0), v_r.flip(1)
     elif not is_gram and zm_ref is None and int(mat.shape[0]) < gn:
@@ -1390,7 +1408,7 @@ def schur_cate_partial_from_rep(
             kd.add_((zr_b @ zr_b.T).double())
             del zr_b
         kd = 0.5 * (kd + kd.T)
-        ev_d, u_d = torch.linalg.eigh(kd)
+        ev_d, u_d = _fast_eigh(kd)
         del kd
         ev_r = ev_d.clamp_min(0.0).flip(0)
         u_d = u_d.flip(1)
@@ -1416,7 +1434,7 @@ def schur_cate_partial_from_rep(
         del zf_ntf, zf_tf
         kd = (z_res_f @ z_res_f.T).double()
         kd = 0.5 * (kd + kd.T)
-        ev_d, u_d = torch.linalg.eigh(kd)
+        ev_d, u_d = _fast_eigh(kd)
         del kd
         ev_r = ev_d.clamp_min(0.0).flip(0)
         u_d = u_d.flip(1)
@@ -1500,7 +1518,8 @@ def schur_cate_partial_from_rep(
             hg_s2 = float(h_gene.square().sum().item())
             pi_sub = (hg_s1 * hg_s1 / max(hg_s2 * float(max(gn, 1)), 1e-20)) if hg_s2 > 1e-20 else 0.0
             pi2_sub = pi_sub * pi_sub
-            pi_norm2 = 9.0 * pi2_sub
+            pi_null = float(gn + 2) / (3.0 * float(max(gn, 1)))
+            pi_norm2 = (pi_sub / max(pi_null, 1e-12)) ** 2
 
             h_tf = (g_ut.square() * w_edge[:, None]).sum(dim=0)
             ht_s1 = float(h_tf.sum().item())
@@ -1644,7 +1663,7 @@ def schur_cate_partial_from_rep(
         return p_cate, k_c
 
     lam_p = float(t) / float(max(n_obs + t, 1))
-    ev_u, vu = torch.linalg.eigh(r_tt_u)
+    ev_u, vu = _fast_eigh(r_tt_u)
     inv_ru = (vu * (1.0 / ((1.0 - lam_p) * ev_u.clamp_min(0.0) + lam_p))[None, :]) @ vu.T
     b_p = inv_ru @ ((1.0 - lam_p) * r_tg_u)
     d_inv_ru = torch.diagonal(inv_ru).clamp_min(1e-12)
@@ -1703,7 +1722,7 @@ def _kernel_hill_epistasis_do(
 
     k_c = k_tot - k_tot.mean(dim=0, keepdim=True) - k_tot.mean(dim=1, keepdim=True) + k_tot.mean()
     k_c = 0.5 * (k_c + k_c.T)
-    ev_k, v_k = torch.linalg.eigh(k_c)
+    ev_k, v_k = _fast_eigh(k_c)
     del k_c
     ev_k = ev_k.clamp_min(0.0)
     pos_k = ev_k > 1e-8
@@ -1734,75 +1753,102 @@ def _kernel_hill_epistasis_do(
 
     a_hat = v_k @ (uty / (ev_k[:, None] + best_lam[None, :]))
     u_tf_targets = u_all[:, tf].clone()
-    del u_all, uty, v_k
+    del u_all, uty
 
-    # Batched exact centered + epistatic leave-self-out deflation across all T regulator targets (< 0.09s at T=195, < 0.8s at T=1600, < 40 MB VRAM!):
-    dt_lso = torch.float32 if t > 400 else torch.float64
-    kt_b = k_tot.to(dt_lso); del k_tot
-    ts1_b = (float(t) * s1).to(dt_lso)
-    eye_m = torch.eye(m, dtype=dt_lso, device=dev).unsqueeze(0)
+    # Spectral PCG leave-self-out solve across all T regulator targets (float64):
+    lam_tf = torch.clamp(best_lam[tf], min=0.15 * e_med)
     inv_t_lso = 1.0 / float(t)
     inv_t2_lso = 0.50 / float(t * t)
-    c35_s = math.sqrt(0.35)
-    b_step = 16
-    for b0 in range(0, t, b_step):
-        b1 = min(t, b0 + b_step)
-        ub_c = u_tf[:, b0:b1].to(dt_lso).T.unsqueeze(2)  # (B, M, 1)
-        pb_c = torch.stack(
-            [p1[:, b0:b1].to(dt_lso).T, c35_s * p2[:, b0:b1].to(dt_lso).T, c35_s * p3[:, b0:b1].to(dt_lso).T], dim=2
-        )  # (B, M, 3)
-        ub_pr = torch.matmul(ub_c, ub_c.transpose(1, 2))  # (B, M, M)
-        k_mb = (
-            kt_b.unsqueeze(0)
-            - inv_t_lso * torch.matmul(pb_c, pb_c.transpose(1, 2))
-            - inv_t2_lso * (ub_pr * (ts1_b.unsqueeze(0) - ub_pr))
-        )
-        del ub_c, pb_c, ub_pr
-        k_mb = k_mb - k_mb.mean(dim=1, keepdim=True) - k_mb.mean(dim=2, keepdim=True) + k_mb.mean(dim=(1, 2), keepdim=True)
-        lam_b = torch.clamp(best_lam[tf[b0:b1]], min=0.15 * e_med).to(dt_lso)
-        sys_b = 0.5 * (k_mb + k_mb.transpose(1, 2)) + lam_b[:, None, None] * eye_m
-        del k_mb
-        rhs_b = u_tf_targets[:, b0:b1].to(dt_lso).T.unsqueeze(2)
-        sol_b = torch.linalg.solve(sys_b, rhs_b).squeeze(2).T.double()
-        a_hat[:, tf[b0:b1]] = sol_b
-        del sys_b, rhs_b, sol_b
-    del kt_b, ts1_b, eye_m, u_tf_targets, best_lam
+    ts1_d = float(t) * s1
 
-    s1_f = (float(t) * s1).to(out_dt); del s1
-    a_f = a_hat.to(out_dt); del a_hat
-    u_f = u_tf.to(out_dt); del u_tf
-    u2_f = u_sq.to(out_dt); del u_sq
-    p1_f, p2_f, p3_f = p1.to(out_dt), p2.to(out_dt), p3.to(out_dt)
+    def _apply_lso(x_mat: torch.Tensor) -> torch.Tensor:
+        xc = x_mat - x_mat.mean(dim=0, keepdim=True)
+        kx = k_tot @ xc
+        d_add = inv_t_lso * (
+            p1 * (p1 * xc).sum(dim=0, keepdim=True)
+            + 0.35 * p2 * (p2 * xc).sum(dim=0, keepdim=True)
+            + 0.35 * p3 * (p3 * xc).sum(dim=0, keepdim=True)
+        )
+        ux = u_tf * xc
+        d_epi = inv_t2_lso * u_tf * ((ts1_d @ ux) - u_tf * (u_sq * xc).sum(dim=0, keepdim=True))
+        y_raw = kx - d_add - d_epi
+        return (y_raw - y_raw.mean(dim=0, keepdim=True)) + lam_tf[None, :] * x_mat
+
+    def _precond_lso(r_mat: torch.Tensor) -> torch.Tensor:
+        return v_k @ ((v_k.T @ r_mat) / (ev_k[:, None] + lam_tf[None, :]))
+
+    x_pcg = _precond_lso(u_tf_targets)
+    r_pcg = u_tf_targets - _apply_lso(x_pcg)
+    z_pcg = _precond_lso(r_pcg)
+    p_pcg = z_pcg.clone()
+    rz_old = (r_pcg * z_pcg).sum(dim=0, keepdim=True)
+    for _ in range(6):
+        if float(r_pcg.abs().max().item()) < 1e-10:
+            break
+        ap_pcg = _apply_lso(p_pcg)
+        p_ap = (p_pcg * ap_pcg).sum(dim=0, keepdim=True)
+        alpha_cg = torch.where((p_ap > 1e-24) & (rz_old > 1e-24), rz_old / p_ap.clamp_min(1e-24), 0.0)
+        x_pcg = x_pcg + alpha_cg * p_pcg
+        r_pcg = r_pcg - alpha_cg * ap_pcg
+        z_pcg = _precond_lso(r_pcg)
+        rz_new = (r_pcg * z_pcg).sum(dim=0, keepdim=True)
+        beta_cg = torch.where((rz_old > 1e-24) & (rz_new > 1e-24), rz_new / rz_old.clamp_min(1e-24), 0.0)
+        p_pcg = z_pcg + beta_cg * p_pcg
+        rz_old = rz_new
+    a_hat[:, tf] = x_pcg
+    del k_tot, v_k, u_tf_targets, best_lam, x_pcg, r_pcg, z_pcg, p_pcg
+
+    dt_sens = torch.float32 if (dev.type == "cuda") else torch.float64
+    c1_f = (p1.T @ a_hat).to(dt_sens)
+    c2_f = (p2.T @ a_hat).to(dt_sens)
+    c3_f = (p3.T @ a_hat).to(dt_sens)
+    s1_sym = 0.5 * (ts1_d + ts1_d.T); del s1, ts1_d
+    ev_s1, v_s1 = torch.linalg.eigh(s1_sym.float() if dt_sens == torch.float32 else s1_sym)
+    del s1_sym
+    ev_s1 = ev_s1.clamp_min(0.0).flip(0)
+    v_s1 = v_s1.flip(1)
+    r_s1 = min(int((ev_s1 > 1e-7).sum().item()), t, 64)
+    qs_f = (v_s1[:, :r_s1] * ev_s1[:r_s1].sqrt()[None, :]).to(dt_sens)
+    qs_Tf = qs_f.T.contiguous()
+    del ev_s1, v_s1
+
+    a_f = a_hat.to(dt_sens); del a_hat
+    u_f = u_tf.to(dt_sens); del u_tf
+    u2_f = u_sq.to(dt_sens); del u_sq
+    p1_f, p2_f, p3_f = p1.to(dt_sens), p2.to(dt_sens), p3.to(dt_sens)
     del p1, p2, p3
-    c1_f = p1_f.T @ a_f
-    c2_f = p2_f.T @ a_f
-    c3_f = p3_f.T @ a_f
 
     sens_total = torch.zeros((t, g), dtype=out_dt, device=dev)
     inv_t = 1.0 / float(t)
     inv_t2 = 0.50 / float(t * t)
 
-    g_tile = 1024 if (t * g) > 8_000_000 else 2048
-    r_tile = 16 if (t * g) > 8_000_000 else 32
+    g_tile = 512
+    r_tile = 16
     for j0 in range(0, g, g_tile):
         sl = slice(j0, min(j0 + g_tile, g))
-        af_s = a_f[:, sl].unsqueeze(0)  # (1, M, Gs)
+        af_s = a_f[:, sl].unsqueeze(0)
         c1_s, c2_s, c3_s = c1_f[:, sl], c2_f[:, sl], c3_f[:, sl]
         for r0 in range(0, t, r_tile):
             r1 = min(t, r0 + r_tile)
-            ur = u_f[:, r0:r1].T.unsqueeze(2)  # (B, M, 1)
-            u2r = u2_f[:, r0:r1].T.unsqueeze(2)  # (B, M, 1)
-            d_add = inv_t * (
-                p1_f[:, r0:r1].T.unsqueeze(2) * c1_s[r0:r1].unsqueeze(1)
-                + 0.35 * p2_f[:, r0:r1].T.unsqueeze(2) * c2_s[r0:r1].unsqueeze(1)
-                + 0.35 * p3_f[:, r0:r1].T.unsqueeze(2) * c3_s[r0:r1].unsqueeze(1)
+            ur = u_f[:, r0:r1].T.unsqueeze(2)
+            u2r = u2_f[:, r0:r1].T.unsqueeze(2)
+            ua_b = ur * af_s
+            s_ua = torch.matmul(qs_f.unsqueeze(0), torch.matmul(qs_Tf.unsqueeze(0), ua_b)) if r_s1 > 0 else torch.zeros_like(ua_b)
+            self_ua = (u2r * af_s).sum(dim=1, keepdim=True)
+            del ua_b
+            d_tot = (
+                inv_t * (
+                    p1_f[:, r0:r1].T.unsqueeze(2) * c1_s[r0:r1].unsqueeze(1)
+                    + 0.35 * p2_f[:, r0:r1].T.unsqueeze(2) * c2_s[r0:r1].unsqueeze(1)
+                    + 0.35 * p3_f[:, r0:r1].T.unsqueeze(2) * c3_s[r0:r1].unsqueeze(1)
+                )
+                + inv_t2 * ur * (s_ua - ur * self_ua)
             )
-            s_ua = torch.matmul(s1_f.unsqueeze(0), ur * af_s)  # (B, M, Gs)
-            self_ua = (u2r * af_s).sum(dim=1, keepdim=True)  # (B, 1, Gs)
-            d_tot = d_add + inv_t2 * ur * (s_ua - ur * self_ua)
-            d_tot = d_tot - d_tot.mean(dim=1, keepdim=True)
+            del s_ua, self_ua
+            d_tot.sub_(d_tot.mean(dim=1, keepdim=True))
             sens_total[r0:r1, sl] = d_tot.square().mean(dim=1).sqrt().to(out_dt)
-    del a_f, c1_f, c2_f, c3_f, p1_f, p2_f, p3_f, u_f, u2_f, s1_f
+            del d_tot
+    del a_f, c1_f, c2_f, c3_f, p1_f, p2_f, p3_f, u_f, u2_f, qs_f, qs_Tf
 
     if out_dt == torch.float32:
         # Tile hub normalization in float64 chunks or compute directly on sens_total:
@@ -1986,7 +2032,7 @@ def _unclosed_boxcox_and_knockout(
     # Whitened knockout depletion on z_bc (then free ev_u, vec_u):
     del ev_u, vec_u
     # Exact O(n^2 g) left-singular ZCA whitening of landmark matrix z_bc (n <= 1,024 for all G):
-    ev_l, u_l = torch.linalg.eigh(0.5 * ((z_bc @ z_bc.T) + (z_bc @ z_bc.T).T))
+    ev_l, u_l = _fast_eigh(0.5 * ((z_bc @ z_bc.T) + (z_bc @ z_bc.T).T))
     w_eig = ((1.0 - lw_u) * ev_l.clamp_min(0.0) + lw_u).pow(-pw_u)
     z_wh = (u_l * w_eig[None, :]) @ (u_l.T @ z_bc)
     del ev_l, u_l
@@ -2071,6 +2117,61 @@ def _unclosed_boxcox_and_knockout(
     return _rms_norm_valid(base_mix, valid), _rms_norm_valid(dual_wide, valid), ko_dep, wk_hub, _rms_norm_valid(wang_raw, valid)
 
 
+def _compute_profile_causal_asymmetry(
+    profile_sub: torch.Tensor,
+    e_tf: torch.Tensor,
+    tf: torch.Tensor,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scale-invariant causal directionality operators on profile_sub: knockout depletion, FWL innovation negentropy, and EIV ratio."""
+    t = int(tf.numel())
+    g_all = int(profile_sub.shape[1])
+    if t < 2 or int(profile_sub.shape[0]) < 8:
+        ones = torch.ones((t, t), dtype=torch.float64, device=device)
+        return ones, ones, ones
+    prof_g = profile_sub.to(device=device, dtype=torch.float64)
+    rt_p = prof_g / prof_g.abs().sum(dim=1, keepdim=True).clamp_min(1e-12)
+    x_lg_tf = (rt_p.sign() * torch.log1p(float(max(g_all, 1)) * rt_p.abs()))[:, tf]
+    u_r = x_lg_tf - x_lg_tf.mean(dim=0, keepdim=True)
+    sd_r = u_r.std(dim=0, unbiased=False, keepdim=True)
+    u_r = torch.where(sd_r > 1e-12, u_r / sd_r.clamp_min(1e-12), 0.0)
+    z_dep = torch.clamp(-u_r, min=0.0).pow(3)
+    w_dep = (z_dep / z_dep.sum(dim=1, keepdim=True).clamp_min(1e-12) - 1.0 / float(max(t, 1))).clamp_min(0.0)
+    p_dep = w_dep * u_r
+    p_dep = p_dep / torch.linalg.vector_norm(p_dep, dim=0, keepdim=True).clamp_min(1e-10)
+    ko_tt = (p_dep.T @ (u_r / torch.linalg.vector_norm(u_r, dim=0, keepdim=True).clamp_min(1e-10))).abs()
+    mx_ko = torch.maximum(ko_tt, ko_tt.T)
+    dir_ko = torch.where(mx_ko > 1e-12, ko_tt / mx_ko.clamp_min(1e-12), 1.0)
+
+    inv_e = torch.minimum(
+        torch.ones((t, t), dtype=torch.float64, device=device),
+        e_tf[None, :].clamp_min(1e-6) / e_tf[:, None].clamp_min(1e-6),
+    )
+
+    # FWL multivariate innovation negentropy asymmetry (DirectLiNGAM innovation non-Gaussianity)
+    x_rw = prof_g[:, tf]
+    u_rw = x_rw - x_rw.mean(dim=0, keepdim=True)
+    sd_rw = u_rw.std(dim=0, unbiased=False, keepdim=True)
+    u_rw = torch.where(sd_rw > 1e-12, u_rw / sd_rw.clamp_min(1e-12), 0.0)
+    m_p = float(max(u_rw.shape[0], 1))
+    lam_f = max(0.05, float(t) / float(max(m_p + t, 1)))
+    eye_t = torch.eye(t, dtype=torch.float64, device=device)
+    gram_f = (1.0 - lam_f) * ((u_rw.T @ u_rw) / m_p) + lam_f * eye_t
+    th_f = torch.linalg.inv(0.5 * (gram_f + gram_f.T) + 1e-8 * eye_t)
+    eps_rw = (u_rw @ th_f) / torch.diagonal(th_f).clamp_min(1e-12)[None, :]
+    eps_rw = eps_rw - eps_rw.mean(dim=0, keepdim=True)
+    sd_e = eps_rw.std(dim=0, unbiased=False, keepdim=True)
+    eps_rw = torch.where(sd_e > 1e-12, eps_rw / sd_e.clamp_min(1e-12), 0.0)
+    lc_f = (torch.nn.functional.softplus(2.0 * eps_rw) - eps_rw - math.log(2.0)).mean(dim=0)
+    g2_f = (eps_rw * torch.exp(-0.5 * eps_rw * eps_rw)).mean(dim=0)
+    j_f = 79.047 * (lc_f - 0.3745672075).square() + 36.0 * g2_f.square()
+    dj_f = j_f[:, None] - j_f[None, :]
+    dj_f.fill_diagonal_(0.0)
+    s_jf = torch.sigmoid(dj_f / dj_f.abs().mean().clamp_min(1e-6))
+    dir_dl = s_jf / torch.maximum(s_jf, s_jf.T).clamp_min(1e-12)
+    return dir_ko, dir_dl, inv_e
+
+
 def infer_unified_grn(
     rep_sq,
     rep_lg,
@@ -2081,6 +2182,7 @@ def infer_unified_grn(
     n_obs: int,
     tf: torch.Tensor,
     prior_mask: Optional[np.ndarray] = None,
+    raw_lg_corr: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, dict]:
     """Unified Marchenko-Pastur, nonlinear cubic-Hill/epistasis kernel do-attribution, and Schur CATE solver."""
     dev = scale.device
@@ -2160,15 +2262,52 @@ def infer_unified_grn(
     kap2 = kappa * kappa
     asym_all = torch.minimum(torch.ones((t, t), dtype=torch.float64, device=dev), d05_all[tf, None] / d05_all[None, tf].clamp_min(1e-12))
     asym_tf = torch.minimum(torch.ones((t, t), dtype=torch.float64, device=dev), d05_tf[:, None] / d05_tf[None, :].clamp_min(1e-12))
-    asym_tt = (1.0 - w_ds) * (kap2 * asym_all + (1.0 - kap2) * (0.35 + 0.65 * asym_tf)) + w_ds * dir_ds
-    del d05_all, d05_tf, asym_all, asym_tf, w_ds
+    asym_tt_base = (1.0 - w_ds) * (kap2 * asym_all + (1.0 - kap2) * (0.35 + 0.65 * asym_tf)) + w_ds * dir_ds
+    del d05_all, d05_tf, asym_all, asym_tf, w_ds, dir_ds
 
+    dir_ko, dir_dl, inv_e = _compute_profile_causal_asymmetry(profile_sub, e[tf], tf, dev)
+    dir_wide_real = 0.45 * dir_ko + 0.35 * inv_e + 0.20 * dir_dl
+    dir_cont = (1.0 - w_wide) * asym_tt_base + w_wide * dir_wide_real
+    del asym_tt_base, dir_ko, dir_dl, dir_wide_real
+
+    # Compute LAVA + CAR once when discrete weight is active so dir_gcv feeds unified directionality on all components:
+    if w_disc > 1e-3:
+        w_lava_lg, w_car_lg = _loo_gcv_lava_gram(rep_lg, active, tf, n_obs, dev)
+        gcv_tt = w_lava_lg[:, tf].abs()
+        mx_g = torch.maximum(gcv_tt, gcv_tt.T)
+        dir_gcv = torch.where(mx_g > 1e-12, gcv_tt / mx_g.clamp_min(1e-12), 1.0)
+        dir_disc = 0.85 * dir_gcv + 0.15 * inv_e
+        del gcv_tt, mx_g, dir_gcv
+    else:
+        w_lava_lg = w_car_lg = None
+        dir_disc = inv_e
+    del inv_e
+
+    dir_uni = w_cont * dir_cont + w_disc * dir_disc
+    del dir_disc
+    # Smooth target-scale symmetrization weight on TF->TF block (0 on compact T=G continuous, ~1 on scRNA & wide continuous)
+    sym_w = float(1.0 - w_cont * (1.0 - w_wide))
+
+    def _apply_tf_dir(mat_in: torch.Tensor, d_tt: torch.Tensor, sw: float) -> torch.Tensor:
+        out_m = mat_in.clone()
+        d_use = d_tt.to(dtype=out_m.dtype)
+        if sw > 1e-4:
+            a_tt = out_m[:, tf].abs()
+            sym_tt = 0.5 * (a_tt + a_tt.T)
+            out_m[:, tf] = out_m[:, tf].sign() * ((1.0 - sw) * a_tt + sw * sym_tt) * d_use
+        else:
+            out_m[:, tf] = out_m[:, tf] * d_use
+        return out_m
+
+    _, r_tg_lg_tail, _ = _extract_rtt_rtg(rep_lg, active, tf, dev)
     nu_ang = w_cont * nu_h_val + w_disc * max(float(dim) - 2.0, 2.0)
-    w_ang_raw = _predict_angular(rw_hd, torch.full_like(scale, nu_ang), e, tf, scale * dc_clean.sqrt(), dim, valid).abs()
+    w_ang_raw = _predict_angular(
+        rw_hd, torch.full_like(scale, nu_ang), e, tf, scale * dc_clean.sqrt(), dim, valid, r_tail=r_tg_lg_tail
+    ).abs()
     del rw_hd, rep_dec, ev_d, vec_d
     w_ang = (sgn_i8.to(torch.float32) * w_ang_raw.float()) if big_tg else (sgn_i8.to(torch.float64) * w_ang_raw)
     del w_ang_raw
-    w_ang[:, tf] = w_ang[:, tf] * (dir_ds.float() if big_tg else dir_ds)
+    w_ang = _apply_tf_dir(w_ang, dir_uni, sym_w)
 
     if big_tg:
         mag_ps_add = 0.5 * _norm_rcw_inplace_f32(m80_s, valid, False) + 0.5 * _norm_rcw_inplace_f32(p50_s, valid, False)
@@ -2198,11 +2337,8 @@ def infer_unified_grn(
     mag_comp = (1.0 - 0.5 * w_wide) * norm_fn(mag_ps, valid) + (0.5 * w_wide) * norm_fn(mag_pl, valid)
     del mag_ps, mag_pl
 
-    asym_use = asym_tt.float() if big_tg else asym_tt
-
-    def _apply_asym_norm(mat_in: torch.Tensor) -> torch.Tensor:
-        out_a = mat_in.clone()
-        out_a[:, tf] = out_a[:, tf] * asym_use
+    def _apply_asym_norm(mat_in: torch.Tensor, use_sym: bool = True) -> torch.Tensor:
+        out_a = _apply_tf_dir(mat_in, dir_cont, sym_w if use_sym else 0.0)
         return norm_fn(out_a, valid)
 
     if w_cubic > 1e-3:
@@ -2218,9 +2354,9 @@ def infer_unified_grn(
         sgn_f = sgn_i8.to(torch.float32 if big_tg else torch.float64)
         w_ang_cont = sgn_f * (
             0.50 * norm_fn(w_ang.abs(), valid)
-            + 0.25 * _apply_asym_norm(wang_bc)
-            + 0.125 * _apply_asym_norm(wk_hub)
-            + 0.125 * _apply_asym_norm(ko_dep)
+            + 0.25 * _apply_asym_norm(wang_bc, True)
+            + 0.125 * _apply_asym_norm(wk_hub, True)
+            + 0.125 * _apply_asym_norm(ko_dep, False)
         )
         del wang_bc, wk_hub, ko_dep, sgn_f
         w_ang = (1.0 - w_cubic) * norm_fn(w_ang, valid) + w_cubic * norm_fn(w_ang_cont, valid)
@@ -2307,12 +2443,8 @@ def infer_unified_grn(
             pc_or = torch.where(valid, sgn_i8.to(torch.float64) * (0.50 * _rms_norm_valid(pcorr50_lg, valid) + 0.50 * _rms_norm_valid(hub50_lg, valid)), 0.0)
         del pcorr50_lg, hub50_lg
 
-        w_lava_lg, w_car_lg = _loo_gcv_lava_gram(rep_lg, active, tf, n_obs, dev)
-        gcv_tt = w_lava_lg[:, tf].abs()
-        mx_g = torch.maximum(gcv_tt, gcv_tt.T)
-        dir_gcv = torch.where(mx_g > 1e-12, gcv_tt / mx_g.clamp_min(1e-12), 1.0)
-        dir_comb = 0.65 * (0.25 + 0.75 * dir_gcv) + 0.35 * dir_ds
-        del gcv_tt, mx_g, dir_gcv
+        # Keep raw LAVA magnitude for multi-lineage quadratic-peak/linear-body fusion before in-place normalization
+        lv_raw_abs = norm_fn(w_lava_lg.abs().float() if big_tg else w_lava_lg.abs(), valid) if w_multi > 1e-3 else None
 
         if big_tg:
             w_lf = w_lava_lg.float(); del w_lava_lg
@@ -2334,37 +2466,45 @@ def infer_unified_grn(
             w_lv = torch.where(valid, sgn_i8.to(torch.float64) * ((0.50 * p_gcv + 0.50 * p_car) * e_gcv * (0.40 + 0.60 * e[None, :].sqrt())), 0.0)
             del p_gcv, p_car, e_gcv
 
-        dc_t = dir_comb.float() if big_tg else dir_comb
-        w_lv[:, tf] = w_lv[:, tf] * dc_t
-        pc_or[:, tf] = pc_or[:, tf] * dc_t
-        w_sc_base = 0.50 * norm_fn(pc_or.clone(), valid) + 0.50 * norm_fn(w_lv.clone(), valid)
+        w_lv = _apply_tf_dir(w_lv, dir_uni, sym_w)
+        pc_or = _apply_tf_dir(pc_or, dir_uni, sym_w)
+        w_sc_base = 0.50 * norm_fn(pc_or, valid) + 0.50 * norm_fn(w_lv, valid)
+        del pc_or, w_lv
 
-        if w_multi > 1e-3:
-            p_cate, k_conf_sc = schur_cate_partial_from_rep(rep_lg, active, tf, n_obs, dev, included_np=valid_np)
-            ct_or = (sgn_i8.to(torch.float32) * p_cate.abs().float()) if big_tg else torch.where(valid, sgn_i8.to(torch.float64) * p_cate.abs(), 0.0)
-            del p_cate
-            if big_tg:
-                ct_or.masked_fill_(~valid, 0.0)
-            ct_or[:, tf] = ct_or[:, tf] * dc_t
-            w_sc_cate = (norm_fn(ct_or, valid) + norm_fn(pc_or, valid) + norm_fn(w_lv, valid)) / 3.0
-            del ct_or, pc_or, w_lv
-            w_sc_atlas = (1.0 - w_multi) * norm_fn(w_sc_base, valid) + w_multi * norm_fn(w_sc_cate, valid)
-            del w_sc_base, w_sc_cate
+        # On multi-lineage atlases (w_multi > 0), fuse sharp multivariate LAVA peaks (lv_raw^2) with un-projected
+        # log-rate lineage correlation (cp_a) instead of erasing lineage programs via Schur-CATE in ranking
+        # (Schur-CATE remains fully active inside _evidence.py for confounder-calibrated FDR).
+        k_conf_sc = 0
+        if w_multi > 1e-3 and lv_raw_abs is not None:
+            dt_m = torch.float32 if big_tg else torch.float64
+            if raw_lg_corr is not None:
+                r_raw_tg = raw_lg_corr[0].to(device=dev, dtype=dt_m)
+                sd_raw_g = raw_lg_corr[1].to(device=dev, dtype=dt_m)
+                cp_mat = r_raw_tg.abs() * sd_raw_g[None, :]
+                del r_raw_tg, sd_raw_g
+            else:
+                cp_mat = r_tg_lg_tail.to(dtype=dt_m).abs() * scale.to(dtype=dt_m)[None, :]
+            cp_a = norm_fn(cp_mat, valid).clamp_min(1e-8)
+            del cp_mat
+            w_m_lin = sgn_i8.to(dt_m) * (lv_raw_abs.clamp_min(1e-8).square() * cp_a.pow(0.25) + 2.0 * cp_a)
+            del lv_raw_abs, cp_a
+            w_m_lin = _apply_tf_dir(w_m_lin, dir_uni, sym_w)
+            w_sc_atlas = (1.0 - w_multi) * norm_fn(w_sc_base, valid) + w_multi * norm_fn(w_m_lin, valid)
+            del w_sc_base, w_m_lin
         else:
-            k_conf_sc = 0
-            del pc_or, w_lv
             w_sc_atlas = w_sc_base
     else:
         k_conf_sc = 0
         del ev_l, vec_l
         w_multi = 0.0
         w_sc_atlas = mag_comp.clone()
+    del r_tg_lg_tail
 
     sgn_f_out = sgn_i8.to(torch.float32 if big_tg else torch.float64)
     w_prec = sgn_f_out * ((1.0 - w_cubic) * mag_comp + w_cubic * mag_cont)
     del mag_comp, mag_cont, sgn_i8
     w_prec.masked_fill_(~valid, 0.0)
-    w_prec[:, tf] = w_prec[:, tf] * (asym_tt.float() if big_tg else asym_tt)
+    w_prec = _apply_tf_dir(w_prec, dir_cont, sym_w)
     w_non = w_cubic * norm_fn(w_prec, valid) + (1.0 - w_cubic) * norm_fn(w_sc_atlas, valid)
     del w_prec, w_sc_atlas
 
@@ -2373,36 +2513,40 @@ def infer_unified_grn(
     w_core = f_eff * norm_fn(w_ang, valid) + (1.0 - f_eff) * norm_fn(w_non, valid)
     del w_ang, w_non
 
-    # Smooth continuous Hill-copula (Van der Waerden) angular + high-dimensional (1 - kappa)^2 ZCA + non-TF Schur-CATE refinement across all T * G:
+    # Smooth continuous Hill-copula (Van der Waerden) angular + high-dimensional (1 - kappa)^2 ZCA + non-TF Schur-CATE refinement:
     wb_abs_c = norm_fn(w_core.abs(), valid)
     w_ref = w_cont * w_cont
-    rv_vc, ac_vc, m_vc = _build_vdw_rep(profile_sub, scale, dev)
-    ev_vc, vec_vc, isp_vc = _eig_from_rep(rv_vc, ac_vc, dev, tf=tf, n_obs=m_vc)
-    _, lmw_vc, pw_vc = _mp_bulk_params(ev_vc, m_vc, int(ac_vc.sum().item()), e_bar=e_tf_bar)
-    rw_vc = _whiten_cross_corr(rv_vc, ac_vc, ev_vc, vec_vc, isp_vc, tf, lam=lmw_vc, power=pw_vc, device=dev)
-    vdw_ang_c = _predict_angular(rw_vc, torch.full_like(scale, float(max(m_vc - 2, 4))), e, tf, scale, min(dim, m_vc), valid).abs()
-    vdw_ang_n = norm_fn(vdw_ang_c.float() if big_tg else vdw_ang_c, valid)
-    del rv_vc, ev_vc, vec_vc, rw_vc, vdw_ang_c
+    if w_ref > 1e-3:
+        rv_vc, ac_vc, m_vc = _build_vdw_rep(profile_sub, scale, dev)
+        ev_vc, vec_vc, isp_vc = _eig_from_rep(rv_vc, ac_vc, dev, tf=tf, n_obs=m_vc)
+        _, lmw_vc, pw_vc = _mp_bulk_params(ev_vc, m_vc, int(ac_vc.sum().item()), e_bar=e_tf_bar)
+        rw_vc = _whiten_cross_corr(rv_vc, ac_vc, ev_vc, vec_vc, isp_vc, tf, lam=lmw_vc, power=pw_vc, device=dev)
+        vdw_ang_c = _predict_angular(rw_vc, torch.full_like(scale, float(max(m_vc - 2, 4))), e, tf, scale, min(dim, m_vc), valid).abs()
+        vdw_ang_n = norm_fn(vdw_ang_c.float() if big_tg else vdw_ang_c, valid)
+        del rv_vc, ev_vc, vec_vc, rw_vc, vdw_ang_c
 
-    add_c = (0.25 * f_eff * w_ref) * vdw_ang_n
-    del vdw_ang_n
-    gn_c = max(0, g_act - t)
-    if gn_c >= 3:
-        p_ct_c, k_conf_c = schur_cate_partial_from_rep(rep_lg, active, tf, n_obs, dev, included_np=valid_np)
-        k_conf_sc = max(k_conf_sc, k_conf_c)
-        ct_c_hub = _norm_rcw_inplace_f32(p_ct_c.abs().float(), valid, pure_mult=True) if big_tg else _rcw_pure_mult_valid(p_ct_c.abs(), valid)
-        f_ntf = (float(gn_c) / float(max(g_act, 1))) ** 2
-        add_c.add_(norm_fn(ct_c_hub, valid), alpha=0.25 * w_ref * f_ntf)
-        del p_ct_c, ct_c_hub
-    ev_zs, vec_zs, isp_zs = _eig_from_rep(rep_sq, active, dev, tf=tf, n_obs=n_obs)
-    rw_zca = _whiten_cross_corr(rep_sq, active, ev_zs, vec_zs, isp_zs, tf, lam=(1.0 - kappa) ** 2, power=0.5 * (1.0 - kappa), device=dev)
-    ang_zca = _predict_angular(rw_zca, torch.full_like(scale, max(float(dim) - 2.0, 2.0)), e, tf, scale, dim, valid).abs()
-    ang_zca_n = norm_fn(ang_zca.float() if big_tg else ang_zca, valid)
-    add_c.add_(ang_zca_n, alpha=0.25 * w_ref * ((1.0 - kappa) ** 2))
-    del ev_zs, vec_zs, rw_zca, ang_zca, ang_zca_n
-    w_final = w_core.sign() * (wb_abs_c + add_c)
-    del wb_abs_c, add_c
-    del asym_tt, sgn_f_out
+        add_c = (0.25 * f_eff * w_ref) * vdw_ang_n
+        del vdw_ang_n
+        gn_c = max(0, g_act - t)
+        if gn_c >= 3:
+            p_ct_c, k_conf_c = schur_cate_partial_from_rep(rep_lg, active, tf, n_obs, dev, included_np=valid_np)
+            k_conf_sc = max(k_conf_sc, k_conf_c)
+            ct_c_hub = _norm_rcw_inplace_f32(p_ct_c.abs().float(), valid, pure_mult=True) if big_tg else _rcw_pure_mult_valid(p_ct_c.abs(), valid)
+            f_ntf = (float(gn_c) / float(max(g_act, 1))) ** 2
+            add_c.add_(norm_fn(ct_c_hub, valid), alpha=0.25 * w_ref * f_ntf)
+            del p_ct_c, ct_c_hub
+        ev_zs, vec_zs, isp_zs = _eig_from_rep(rep_sq, active, dev, tf=tf, n_obs=n_obs)
+        rw_zca = _whiten_cross_corr(rep_sq, active, ev_zs, vec_zs, isp_zs, tf, lam=(1.0 - kappa) ** 2, power=0.5 * (1.0 - kappa), device=dev)
+        ang_zca = _predict_angular(rw_zca, torch.full_like(scale, max(float(dim) - 2.0, 2.0)), e, tf, scale, dim, valid).abs()
+        ang_zca_n = norm_fn(ang_zca.float() if big_tg else ang_zca, valid)
+        add_c.add_(ang_zca_n, alpha=0.25 * w_ref * ((1.0 - kappa) ** 2))
+        del ev_zs, vec_zs, rw_zca, ang_zca, ang_zca_n
+        add_c = _apply_tf_dir(add_c, dir_cont, sym_w)
+        w_final = w_core.sign() * (wb_abs_c + add_c)
+        del add_c
+    else:
+        w_final = w_core.sign() * wb_abs_c
+    del wb_abs_c, dir_uni, dir_cont, sgn_f_out
     w_final.masked_fill_(~valid, 0.0)
 
     diag = {

@@ -311,11 +311,18 @@ class GRNResult:
 
 
 class Nomos:
-    """Zero-tuning causal Gene Regulatory Network inference engine."""
+    """Zero-tuning Gene Regulatory Network inference engine (deterministic closed-form observational & perturbation inference).
+
+    Observational e-BH q-values test conditional association under stated identifiability assumptions
+    (absent rotational-twin unmeasured confounders); supply ``perturbation_key`` for interventional evidence.
+    Inference is fully deterministic (``seed`` is validated and retained for API compatibility with zero seed variance).
+    """
 
     def __init__(self, device: str = "auto", seed: int = 42, chunk_size: int = 8192):
         self.device = device
         self.seed = int(seed)
+        if self.seed < 0:
+            raise ValueError("seed must be non-negative.")
         self.chunk_size = int(chunk_size)
         if self.chunk_size <= 0:
             raise ValueError("chunk_size must be positive.")
@@ -355,7 +362,7 @@ class Nomos:
         compute_fdr: bool = True,
         fdr_alpha: float = 0.05,
     ) -> GRNResult:
-        """Fit a directed, signed causal gene regulatory network from observational or interventional expression."""
+        """Fit a directed, signed GRN; observational e-BH tests conditional association and perturbation_key adds interventional evidence."""
         t0 = time.perf_counter()
         X, gnames = _extract_matrix_and_names(data, gene_names=gene_names, layer=layer)
         N, G = int(X.shape[0]), int(X.shape[1])
@@ -510,10 +517,12 @@ class Nomos:
             )
             mask_act = mask_arr[np.ix_(tf_act_rows, active_idx)] if mask_arr is not None else None
             tf_act_t = torch.as_tensor(tf_act_cols, dtype=torch.long, device=dev)
+            raw_lg_corr = getattr(x_act_view, "_raw_lg_corr", None)
             w_act, beta_act, diag_resp = infer_unified_grn(
-                z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, n_obs, tf_act_t, prior_mask=mask_act
+                z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, n_obs, tf_act_t,
+                prior_mask=mask_act, raw_lg_corr=raw_lg_corr,
             )
-            del z_sq, z_lg
+            del z_sq, z_lg, raw_lg_corr
 
             if g_act == G and len(tf_act_rows) == T:
                 del weights, beta_std
@@ -528,17 +537,27 @@ class Nomos:
                 w_ref_fdr = w_act
             scale_full[active_idx] = scale_act.cpu().numpy()
 
-            rb_sd = max(256, min(int(self.chunk_size), max(512, (8 * 1024 * 1024) // max(g_act, 1))))
-            sd_s1 = torch.zeros(g_act, dtype=torch.float64, device=dev)
-            sd_s2 = torch.zeros(g_act, dtype=torch.float64, device=dev)
-            for s0 in range(0, n_obs, rb_sd):
-                blk_sd = x_act_view.gpu_chunk_f64(s0, min(n_obs, s0 + rb_sd), dev)
-                sd_s1 += blk_sd.sum(dim=0)
-                sd_s2 += blk_sd.square().sum(dim=0)
-                del blk_sd
-            sd_mu = sd_s1 / float(max(n_obs, 1))
-            col_sd_full[active_idx] = torch.clamp(sd_s2 / float(max(n_obs, 1)) - sd_mu * sd_mu, min=0.0).sqrt().cpu().numpy()
-            del sd_s1, sd_s2, sd_mu
+            if x_act_view._csr_indptr is not None:
+                c_idx = x_act_view._csr_indices
+                c_dat = np.asarray(x_act_view._csr_data, dtype=np.float64)
+                n_inv = 1.0 / float(max(n_obs, 1))
+                sd_mu_np = np.bincount(c_idx, weights=c_dat, minlength=g_act) * n_inv
+                sd_s2_np = np.bincount(c_idx, weights=c_dat * c_dat, minlength=g_act) * n_inv
+                col_sd_full[active_idx] = np.sqrt(np.maximum(sd_s2_np - sd_mu_np * sd_mu_np, 0.0))
+                del c_dat, sd_mu_np, sd_s2_np
+            else:
+                rb_sd = max(256, min(int(self.chunk_size), max(512, (8 * 1024 * 1024) // max(g_act, 1))))
+                sd_s1 = torch.zeros(g_act, dtype=torch.float64, device=dev)
+                sd_s2 = torch.zeros(g_act, dtype=torch.float64, device=dev)
+                for s0 in range(0, n_obs, rb_sd):
+                    blk_sd = x_act_view.gpu_chunk_f64(s0, min(n_obs, s0 + rb_sd), dev)
+                    sd_s1 += blk_sd.sum(dim=0)
+                    sd_s2 += blk_sd.square().sum(dim=0)
+                    del blk_sd
+                sd_mu = sd_s1 / float(max(n_obs, 1))
+                col_sd_full[active_idx] = torch.clamp(sd_s2 / float(max(n_obs, 1)) - sd_mu * sd_mu, min=0.0).sqrt().cpu().numpy()
+                del sd_s1, sd_s2, sd_mu
+            x_act_view.clear_gpu_cache()
 
             ps_dt = np.float32 if (int(profile_sub_act.shape[0]) * G) > 20_000_000 else np.float64
             profile_sub_full = np.zeros((profile_sub_act.shape[0], G), dtype=ps_dt)
@@ -750,7 +769,8 @@ class Nomos:
                             )
                             mg_act = mask_arr[np.ix_(tfr_g, act_g)] if mask_arr is not None else None
                             wg_act, _, _ = infer_unified_grn(
-                                zg_sq, zg_lg, pg_sub, eg, scg, dg, ng, torch.as_tensor(tfc_g, dtype=torch.long, device=dev), prior_mask=mg_act
+                                zg_sq, zg_lg, pg_sub, eg, scg, dg, ng, torch.as_tensor(tfc_g, dtype=torch.long, device=dev),
+                                prior_mask=mg_act, raw_lg_corr=getattr(vg, "_raw_lg_corr", None),
                             )
                             wg_full[np.ix_(tfr_g, act_g)] = wg_act
                             cent_full[act_g] = pg_sub.mean(dim=0).cpu().numpy()
