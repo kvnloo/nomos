@@ -8,7 +8,7 @@ import numpy as np
 from scipy import sparse
 from scipy.special import log_ndtr, ndtri
 import torch
-from ._response import _krylov_non_tf_spikes, schur_cate_partial_from_rep
+from ._response import _fast_eigh, _krylov_non_tf_spikes, schur_cate_partial_from_rep
 
 
 def _det_median(x: torch.Tensor, dim: int = -1, keepdim: bool = False) -> torch.Tensor:
@@ -88,20 +88,56 @@ def _masked_tf_partial_from_blocks(
     expected_unmasked[np.arange(t), tf_cpu] = False
 
     lam_full = float(t) / float(max(n_obs + t, 1))
-    ev_t, v_t = torch.linalg.eigh(r_tt)
-    ev_t = ev_t.clamp_min(0.0)
-    df_tf = float(((1.0 - lam_full) * ev_t / ((1.0 - lam_full) * ev_t + lam_full)).sum().item())
-
-    if np.array_equal(included_np, expected_unmasked):
-        th_tt = (v_t * (1.0 / ((1.0 - lam_full) * ev_t + lam_full))[None, :]) @ v_t.T
-        b_mat = th_tt @ ((1.0 - lam_full) * r_tg)
-        sig2 = (1.0 - ((1.0 - lam_full) * r_tg * b_mat).sum(dim=0)).clamp_min(1e-6)
-        dt = torch.diagonal(th_tt).clamp_min(1e-12)
-        pcorr = b_mat / torch.sqrt(sig2[None, :] * dt[:, None] + b_mat.square())
-        p_tt = -th_tt / torch.sqrt(dt[:, None] * dt[None, :])
-        p_tt.fill_diagonal_(0.0)
-        pcorr[:, tf_t] = p_tt
-        return np.clip(pcorr.cpu().numpy(), -0.999999, 0.999999), df_tf
+    is_unmasked = np.array_equal(included_np, expected_unmasked)
+    use_f32_m = (dev.type == "cuda") and (t > 512)
+    if use_f32_m:
+        a_f = (1.0 - lam_full) * r_tt.float() + lam_full * torch.eye(t, dtype=torch.float32, device=dev)
+        chol_t, info_c = torch.linalg.cholesky_ex(a_f)
+        if int(info_c.item()) == 0:
+            th_tt = torch.cholesky_inverse(chol_t).double()
+            df_tf = max(0.0, float(t) - lam_full * float(torch.diagonal(th_tt).sum().item()))
+            if is_unmasked:
+                b_mat = torch.cholesky_solve(((1.0 - lam_full) * r_tg).float(), chol_t).double()
+                sig2 = (1.0 - ((1.0 - lam_full) * r_tg * b_mat).sum(dim=0)).clamp_min(1e-6)
+                dt = torch.diagonal(th_tt).clamp_min(1e-12)
+                pcorr = b_mat / torch.sqrt(sig2[None, :] * dt[:, None] + b_mat.square())
+                p_tt = -th_tt / torch.sqrt(dt[:, None] * dt[None, :])
+                p_tt.fill_diagonal_(0.0)
+                pcorr[:, tf_t] = p_tt
+                return np.clip(pcorr.cpu().numpy(), -0.999999, 0.999999), df_tf
+            del th_tt
+        a_tt = a_f
+    else:
+        a_tt = (1.0 - lam_full) * r_tt + lam_full * torch.eye(t, dtype=torch.float64, device=dev)
+        chol_t, info_c = torch.linalg.cholesky_ex(a_tt)
+        if int(info_c.item()) == 0:
+            th_tt = torch.cholesky_inverse(chol_t)
+            df_tf = max(0.0, float(t) - lam_full * float(torch.diagonal(th_tt).sum().item()))
+            if is_unmasked:
+                b_mat = torch.cholesky_solve((1.0 - lam_full) * r_tg, chol_t)
+                sig2 = (1.0 - ((1.0 - lam_full) * r_tg * b_mat).sum(dim=0)).clamp_min(1e-6)
+                dt = torch.diagonal(th_tt).clamp_min(1e-12)
+                pcorr = b_mat / torch.sqrt(sig2[None, :] * dt[:, None] + b_mat.square())
+                p_tt = -th_tt / torch.sqrt(dt[:, None] * dt[None, :])
+                p_tt.fill_diagonal_(0.0)
+                pcorr[:, tf_t] = p_tt
+                return np.clip(pcorr.cpu().numpy(), -0.999999, 0.999999), df_tf
+            del th_tt
+    if int(info_c.item()) != 0:
+        ev_t, v_t = _fast_eigh(r_tt)
+        ev_t = ev_t.clamp_min(0.0)
+        df_tf = float(((1.0 - lam_full) * ev_t / ((1.0 - lam_full) * ev_t + lam_full)).sum().item())
+        if is_unmasked:
+            th_tt = (v_t * (1.0 / ((1.0 - lam_full) * ev_t + lam_full))[None, :]) @ v_t.T
+            b_mat = th_tt @ ((1.0 - lam_full) * r_tg)
+            sig2 = (1.0 - ((1.0 - lam_full) * r_tg * b_mat).sum(dim=0)).clamp_min(1e-6)
+            dt = torch.diagonal(th_tt).clamp_min(1e-12)
+            pcorr = b_mat / torch.sqrt(sig2[None, :] * dt[:, None] + b_mat.square())
+            p_tt = -th_tt / torch.sqrt(dt[:, None] * dt[None, :])
+            p_tt.fill_diagonal_(0.0)
+            pcorr[:, tf_t] = p_tt
+            return np.clip(pcorr.cpu().numpy(), -0.999999, 0.999999), df_tf
+    del a_tt, chol_t
 
     uniq_patterns, inv_grp = np.unique(included_np, axis=1, return_inverse=True)
     p_out = torch.zeros((t, g), dtype=torch.float64, device=dev)
@@ -206,7 +242,7 @@ def _unified_whitened_pearl_channel(
                 kd.add_((zb @ zb.T).double())
                 del zb
             kd = 0.5 * (kd + kd.T)
-            ev_d, u_d = torch.linalg.eigh(kd)
+            ev_d, u_d = _fast_eigh(kd)
             ev_n = ev_d.clamp_min(0.0).flip(0)
             u_n = u_d.flip(1)
             ms = min(n_obs, gn)
@@ -236,7 +272,7 @@ def _unified_whitened_pearl_channel(
             if m_dual < gn:
                 kd = (z_ntf.float() @ z_ntf.float().T).double() if (m_dual * gn > 15_000_000) else (z_ntf.double() @ z_ntf.double().T)
                 kd = 0.5 * (kd + kd.T)
-                ev_d, u_d = torch.linalg.eigh(kd)
+                ev_d, u_d = _fast_eigh(kd)
                 ev_n = ev_d.clamp_min(0.0).flip(0)
                 u_n = u_d.flip(1)
                 ms = min(n_obs, gn)
@@ -267,7 +303,13 @@ def _unified_whitened_pearl_channel(
             ek = (sk[:ks_eff] * sk[:ks_eff]).clamp_min(1e-12)
             ut_z = ut_z[:ks_eff]
             ut_tf = ut_z[:, tf_t]
-            ev_rt, v_rt = torch.linalg.eigh(0.5 * (g_tt + g_tt.T))
+            g_sym_t = 0.5 * (g_tt + g_tt.T)
+            if device.type == "cuda" and int(g_sym_t.shape[0]) > 256:
+                ev_f, v_f = torch.linalg.eigh(g_sym_t.float())
+                ev_rt, v_rt = ev_f.double(), v_f.double()
+                del ev_f, v_f
+            else:
+                ev_rt, v_rt = _fast_eigh(g_sym_t)
             inv_rt = torch.where(ev_rt > 1e-6, 1.0 / ev_rt.clamp_min(1e-6), 0.0)
             r2_tf = (((ut_tf @ v_rt).square()) * inv_rt[None, :]).sum(dim=1).clamp(0.0, 1.0)
             psi = (1.0 - r2_tf).square()
@@ -511,11 +553,21 @@ def conditional_ranks(
     if np.any(pos_nu):
         z_p = z_cal[pos_nu]
         r_p = r_scale[pos_nu]
-        la = log_ndtr(r_p - z_p)
-        lb = log_ndtr(-z_p)
-        log_tail = la + np.log1p(-np.exp(np.minimum(lb - la, -1e-15)))
-        log_e_p = 0.5 * (z_p * z_p) + log_tail + 0.5 * math.log(2.0 * math.pi) - np.log(r_p) - math.log(2.0)
-        e_inc[pos_nu] = np.exp(np.minimum(log_e_p, 600.0))
+        if device.type == "cuda" and int(z_p.size) > 250_000:
+            zp_t = torch.as_tensor(z_p, dtype=torch.float64, device=device)
+            rp_t = torch.as_tensor(r_p, dtype=torch.float64, device=device)
+            la_t = torch.special.log_ndtr(rp_t - zp_t)
+            lb_t = torch.special.log_ndtr(-zp_t)
+            lt_t = la_t + torch.log1p(-torch.exp((lb_t - la_t).clamp_max(-1e-15)))
+            le_t = 0.5 * zp_t.square() + lt_t + 0.5 * math.log(2.0 * math.pi) - rp_t.log() - math.log(2.0)
+            e_inc[pos_nu] = torch.exp(le_t.clamp_max(600.0)).cpu().numpy()
+            del zp_t, rp_t, la_t, lb_t, lt_t, le_t
+        else:
+            la = log_ndtr(r_p - z_p)
+            lb = log_ndtr(-z_p)
+            log_tail = la + np.log1p(-np.exp(np.minimum(lb - la, -1e-15)))
+            log_e_p = 0.5 * (z_p * z_p) + log_tail + 0.5 * math.log(2.0 * math.pi) - np.log(r_p) - math.log(2.0)
+            e_inc[pos_nu] = np.exp(np.minimum(log_e_p, 600.0))
     e_out = np.zeros((t_len, g), dtype=np.float64)
     e_out[included] = e_inc
     return e_out
@@ -635,6 +687,14 @@ def _signed_depth_score(pa_loo: np.ndarray, pz_loo: np.ndarray) -> Tuple[np.ndar
     if snr_rm > 1e-6:
         s_rm = np.log(-np.log(np.clip(f_rmin, 1e-6, 1.0 - 1e-6)))
         a_rm = s_rm - float(s_rm.mean())
+        rm_c = -(r_min[:, 0] - float(r_min[:, 0].mean()))
+        sd_rm_v = float(rm_c.std())
+        sd_a = float(a_rm.std())
+        if sd_rm_v > 1e-10 and sd_a > 1e-10:
+            c_rm = float(np.mean(a_rm * rm_c)) / (sd_a * sd_rm_v)
+            if c_rm > 0.0:
+                w_c = c_rm * c_rm
+                a_rm = (1.0 - w_c) * a_rm + w_c * (rm_c * (sd_a / sd_rm_v))
 
     # Smooth SNR-weighted fusion aligned to highest-SNR anchor channel
     chans = ((snr_fl, a_fl), (snr_ivw, a_iv), (snr_med, a_med), (snr_rm, a_rm))

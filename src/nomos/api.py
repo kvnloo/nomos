@@ -520,7 +520,6 @@ class Nomos:
             w_act, beta_act, diag_resp = infer_unified_grn(
                 z_sq, z_lg, profile_sub_act, e_rel, scale_act, dim, n_obs, tf_act_t,
                 prior_mask=mask_act,
-                batch_sub=getattr(x_act_view, "_batch_sub", None),
             )
             del z_sq, z_lg
 
@@ -778,7 +777,7 @@ class Nomos:
                             mg_act = mask_arr[np.ix_(tfr_g, act_g)] if mask_arr is not None else None
                             wg_act, _, _ = infer_unified_grn(
                                 zg_sq, zg_lg, pg_sub, eg, scg, dg, ng, torch.as_tensor(tfc_g, dtype=torch.long, device=dev),
-                                prior_mask=mg_act, batch_sub=getattr(vg, "_batch_sub", None),
+                                prior_mask=mg_act,
                             )
                             wg_full[np.ix_(tfr_g, act_g)] = wg_act
                             cent_full[act_g] = pg_sub.mean(dim=0).cpu().numpy()

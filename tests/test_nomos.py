@@ -955,7 +955,7 @@ def test_fractional_float_continuity_and_fast_perturbation_parity():
 
 
 def test_cpu_batched_kernel_solve_contiguous():
-    """Verify CPU Intel oneMKL batched solve in _kernel_hill_epistasis_do succeeds on continuous log1p input."""
+    """Verify CPU Intel oneMKL batched solve in unified nonlinear response succeeds on continuous log1p input."""
     rng = np.random.default_rng(19)
     X = np.log1p(rng.poisson(1.5, size=(600, 120)).astype(np.float32) * 10.0)
     res = Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(24)), compute_fdr=False)
@@ -2105,7 +2105,7 @@ def test_predict_angular_no_inverse_e_tf_rank_inversion():
 
 
 def test_multibatch_wmulti_raw_lg_corr_no_batch_leak():
-    """Multi-lineage multi-batch atlas (w_multi > 0.5) with batch_key must not leak fake batch edges via raw_lg_corr."""
+    """Multi-lineage multi-batch atlas (w_multi > 0.5) with batch_key must not leak fake batch edges via multi-lineage weighting."""
     rng = np.random.default_rng(2026)
     n_lin, n_per = 22, 110
     n_tot = n_lin * n_per
@@ -2279,3 +2279,82 @@ def test_boxcox_smooth_near_zero_negative_perturbation():
     r1 = Nomos(device="cpu", seed=42).fit(x_eps, tf_names=list(range(t)), compute_fdr=False)
     rel_diff = float(np.linalg.norm(r1.weights - r0.weights) / max(np.linalg.norm(r0.weights), 1e-12))
     assert rel_diff < 1e-2, f"Discontinuous near-zero negative jump: rel_diff={rel_diff:.4f}"
+
+
+def test_multibatch_heteroskedastic_technical_null_wmulti_zero():
+    """Pure 10-batch heteroskedastic (mean + 4x variance) technical null with batch_key must yield w_multi < 0.05."""
+    rng = np.random.default_rng(2718)
+    n_b, n_per = 10, 120
+    n_tot, g, t = n_b * n_per, 360, 20
+    batch = np.repeat(np.arange(n_b), n_per)
+    z = rng.normal(0.0, 1.0, size=(n_tot, g))
+    batch_sd = np.linspace(0.5, 2.5, n_b)[:, None] * rng.lognormal(0.0, 0.3, size=(n_b, g))
+    batch_mu = rng.normal(0.0, 2.0, size=(n_b, g))
+    X = batch_mu[batch] + batch_sd[batch] * z
+    res = Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(t)), batch_key=batch, compute_fdr=False)
+    wm = 1.0 - float(res.diagnostics["f_bio"])
+    assert wm < 0.05, f"Heteroskedastic batch effects leaked into w_multi={wm:.4f} (expected < 0.05)"
+
+
+def test_single_tf_sign_flip_bipolar_symmetry():
+    """Flipping the sign of a single TF column on bipolar Gaussian data must leave off-row weights invariant (< 1e-11) and flip the TF row anti-covariantly."""
+    rng = np.random.default_rng(404)
+    n, g, t = 240, 64, 12
+    X = rng.normal(0.0, 1.0, size=(n, g))
+    for k in range(4):
+        X[:, t + k] = 0.65 * X[:, k] + 0.75 * rng.normal(0.0, 1.0, size=n)
+    Xf = X.copy()
+    Xf[:, 0] = -Xf[:, 0]
+    w0 = Nomos(device="cpu", seed=42).fit(X, tf_names=list(range(t)), compute_fdr=False).weights
+    wf = Nomos(device="cpu", seed=42).fit(Xf, tf_names=list(range(t)), compute_fdr=False).weights
+    off_row = float(np.max(np.abs(np.delete(wf - w0, 0, axis=0)[:, 1:])))
+    tf_row = float(np.max(np.abs(wf[0, 1:] + w0[0, 1:])))
+    tf_col = float(np.max(np.abs(wf[1:, 0] + w0[1:, 0])))
+    assert off_row < 1e-11 and tf_row < 1e-11 and tf_col < 1e-11, f"Single-TF flip drift: off={off_row:.2e}, row={tf_row:.2e}, col={tf_col:.2e}"
+
+
+def test_boxcox_per_column_extreme_scale_invariance():
+    """Zero-anchored Box-Cox must be invariant to simultaneous 1e12 and 1e-9 per-column scaling."""
+    import torch
+    from nomos._response import _unclosed_boxcox_and_knockout
+    rng = np.random.default_rng(7)
+    x_pos = np.abs(rng.normal(size=(160, 40))) + 0.05
+    dev = torch.device("cpu")
+    xp = torch.as_tensor(x_pos, dtype=torch.float64, device=dev)
+    tf_t = torch.arange(10, dtype=torch.long, device=dev)
+    val = torch.ones((10, 40), dtype=torch.bool, device=dev)
+    val[torch.arange(10, device=dev), tf_t] = False
+    b0 = _unclosed_boxcox_and_knockout(xp, tf_t, val, dev)
+    xp_s = xp.clone()
+    xp_s[:, 0] *= 1e12
+    xp_s[:, 15] *= 1e-9
+    bs = _unclosed_boxcox_and_knockout(xp_s, tf_t, val, dev)
+    max_diff = max(float((bs[k] - b0[k]).abs().max().item()) for k in range(4))
+    assert max_diff < 1e-10, f"Per-column 1e12/1e-9 scale drift too large: {max_diff:.3e}"
+
+
+def test_channel_d_unseen_seed818_per_cell_zscore_zero_fp():
+    """R^2-weighted continuous row-minimum Channel D must yield 0 FP on unseen seed-818 per_cell_zscore 0.5x null."""
+    rng = np.random.default_rng(818)
+    n_c, n_a, a_sz, g = 2500, 6, 250, 400
+    n_tot = n_c + n_a * a_sz
+    p_g = rng.lognormal(0.0, 0.9, size=g)
+    p_g /= p_g.sum()
+    lib = 2000.0 * np.exp(rng.normal(0.0, 0.4, size=n_tot))
+    lib[n_c:] *= 0.5
+    rates = lib[:, None] * p_g[None, :]
+    labels = ["control"] * n_c
+    for a in range(n_a):
+        s0, s1 = n_c + a * a_sz, n_c + (a + 1) * a_sz
+        labels.extend([f"G{a}"] * a_sz)
+        rates[s0:s1, a] = 0.0
+    x = rng.poisson(rates).astype(np.float64)
+    rs = np.maximum(x.sum(axis=1, keepdims=True), 1.0)
+    lp = np.log1p(1e4 * x / rs)
+    m = (lp - lp.mean(axis=1, keepdims=True)) / np.maximum(lp.std(axis=1, keepdims=True), 1e-8)
+    genes = [f"G{j}" for j in range(g)]
+    res = Nomos(device="cpu", seed=42).fit(
+        m, tf_names=genes[:n_a], gene_names=genes,
+        perturbation_key=np.array(labels), control_label="control", compute_fdr=True,
+    )
+    assert int(res.selected.sum()) == 0, f"Expected 0 FP on seed-818 per_cell_zscore 0.5x, got {int(res.selected.sum())}"
